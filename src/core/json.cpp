@@ -482,6 +482,15 @@ void JsonBuilder::SetValue(const std::string& key, JsonBuilder&& child)
     m_impl->document[key] = std::move(child.m_impl->document);
 }
 
+void JsonBuilder::SetStringArray(const std::string& key, const std::vector<std::string>& values)
+{
+    nlohmann::json array = nlohmann::json::array();
+    for (const std::string& value : values) {
+        array.push_back(value);
+    }
+    m_impl->document[key] = std::move(array);
+}
+
 std::string JsonBuilder::ToJson() const
 {
     // `dump` with `error_handler_t::replace` rather than the default. The default throws on

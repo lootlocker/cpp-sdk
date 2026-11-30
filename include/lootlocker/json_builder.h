@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace lootlocker {
 
@@ -66,6 +67,14 @@ public:
         to_json(child, value);
         SetValue(key, std::move(child));
     }
+
+    // An array of strings, under `key`.
+    //
+    // Needed by the state store, which keeps a list of saved player ULIDs. A JSON array
+    // rather than a delimited string, because a delimiter has to be chosen to be impossible
+    // in the values - and `FileStateWriter` already sanitises newlines, which is how the
+    // first attempt at this silently flattened two players into one.
+    void SetStringArray(const std::string& key, const std::vector<std::string>& values);
 
     // The serialised object. Never throws: invalid UTF-8 in a string is replaced rather
     // than aborting, because the build has exceptions disabled and a player name is not

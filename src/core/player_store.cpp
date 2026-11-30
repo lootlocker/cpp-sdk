@@ -1,5 +1,10 @@
 #include "player_store.h"
 
+#include <lootlocker/json_builder.h>
+#include <lootlocker/json_value.h>
+
+#include "json.h"
+
 #include <algorithm>
 #include <map>
 #include <utility>
@@ -9,71 +14,112 @@ namespace core {
 
 namespace {
 
-// The metadata record: the saved ULIDs, in order.
+// The metadata record: the saved ULIDs, in order, plus a format version.
 //
-// A single key holding a comma-separated list, because `IStateWriter` has no list type and
-// adding one would change the seam for every adopter.
-//
-// **Comma, not newline.** `FileStateWriter` sanitises newlines to spaces (a value must not
-// break the line-based file format), so a newline-separated list would silently flatten into
-// one unparseable entry. A ULID is Crockford base32 - `0-9` and `A-Z` minus `I`, `L`, `O`,
-// `U` - so a comma cannot appear in one.
+// **One key holding one JSON document**, not a delimited string. A delimiter has to be
+// chosen to be impossible in the values, and `FileStateWriter` sanitises newlines - which is
+// how the first attempt at this silently flattened two players into one entry.
 const char* const kMetadataKey = "players";
 
-// Per-player keys. Prefixed so a player's data cannot collide with the metadata record or
-// with anything an adopter stores in the same writer.
-const char* const kSessionTokenKey      = "session_token";
-const char* const kPlayerIdentifierKey  = "player_identifier";
-const char* const kPlayerUlidKey        = "player_ulid";
-const char* const kPublicUidKey         = "public_uid";
-const char* const kPlayerNameKey        = "player_name";
-const char* const kPlayerIdKey          = "player_id";
-const char* const kPlayerCreatedAtKey   = "player_created_at";
-const char* const kSeenBeforeKey        = "seen_before";
-const char* const kCheckGrantsKey       = "check_grant_notifications";
-const char* const kGuestIdentifierKey   = "guest_identifier";
-const char* const kWhiteLabelEmailKey   = "white_label_email";
-const char* const kWhiteLabelTokenKey   = "white_label_token";
+// The format version. Present so a future layout change can be migrated rather than guessed
+// at; the flat-key layout had nowhere to record one, which is why the legacy key had to be
+// deleted and hoped about.
+constexpr int kFormatVersion = 1;
 
-// The legacy flat key from before D29. Ignored and deleted rather than honoured: a stale
-// file would otherwise resurrect a dead account.
-const char* const kLegacyGuestIdentifierKey = "guest_identifier";
-
-std::string PlayerKey(const std::string& ulid, const char* field)
+// One key per player, holding that player's record as a JSON document.
+//
+// **One write per player, not twelve.** The flat-key layout made a separate `SetString` call
+// per field, and `FileStateWriter` rewrites the whole file on every write - so saving one
+// player was twelve full rewrites and a crash between any two left a half-written record.
+std::string PlayerKey(const std::string& ulid)
 {
-    return "player_" + ulid + "_" + field;
+    return "player_" + ulid;
 }
 
-std::vector<std::string> SplitList(const std::string& text)
+} // namespace
+
+} // namespace core
+
+// In `lootlocker`, not `lootlocker::core`, because `session.h` declares it there and
+// `JsonBuilder::Set` finds it by ADL.
+void to_json(JsonBuilder& b, const Session& s)
 {
-    std::vector<std::string> out;
-    std::string current;
-    for (const char c : text) {
-        if (c == ',') {
-            if (!current.empty()) {
-                out.push_back(current);
-                current.clear();
-            }
-        } else {
-            current.push_back(c);
-        }
-    }
-    if (!current.empty()) {
-        out.push_back(current);
-    }
-    return out;
+    b.Set("session_token", s.session_token);
+    b.Set("player_identifier", s.player_identifier);
+    b.Set("player_ulid", s.player_ulid);
+    b.Set("public_uid", s.public_uid);
+    b.Set("player_name", s.player_name);
+    b.Set("player_id", s.player_id);
+    b.Set("player_created_at", s.player_created_at);
+    b.Set("seen_before", s.seen_before);
+    b.Set("check_grant_notifications", s.check_grant_notifications);
 }
 
-std::string JoinList(const std::vector<std::string>& items)
+namespace core {
+namespace {
+
+// The record as one document. `version` is written so a future reader can tell what it is
+// looking at.
+void to_json(JsonBuilder& b, const PlayerRecord& r)
 {
-    std::string out;
-    for (std::size_t i = 0; i < items.size(); ++i) {
-        if (i != 0) {
-            out.push_back(',');
-        }
-        out += items[i];
+    b.Set("version", kFormatVersion);
+    b.Set("player_ulid", r.player_ulid);
+    b.Set("guest_identifier", r.guest_identifier);
+    b.Set("white_label_email", r.white_label_email);
+    b.Set("white_label_token", r.white_label_token);
+
+    if (r.session.has_value()) {
+        b.Set("session", *r.session);
     }
-    return out;
+}
+
+// Reads a record back. Returns false when the document is not a record this version
+// understands, so a corrupt or future-version entry is skipped rather than half-loaded.
+bool FromJson(const JsonValue& j, PlayerRecord& out)
+{
+    if (j.GetKind() != JsonValue::Kind::Object) {
+        return false;
+    }
+
+    const JsonValue version = j["version"];
+    if (!version.IsInteger() || version.AsInt64() != kFormatVersion) {
+        return false;
+    }
+
+    Error error;
+    if (!ReadRequiredString(j, "player_ulid", out.player_ulid, error)) {
+        return false;
+    }
+    if (!ReadOptionalString(j, "guest_identifier", out.guest_identifier, error) ||
+        !ReadOptionalString(j, "white_label_email", out.white_label_email, error) ||
+        !ReadOptionalString(j, "white_label_token", out.white_label_token, error)) {
+        return false;
+    }
+
+    const JsonValue session = j["session"];
+    if (session.GetKind() == JsonValue::Kind::Object) {
+        Session s;
+        if (!ReadRequiredString(session, "session_token", s.session_token, error) ||
+            !ReadOptionalString(session, "player_identifier", s.player_identifier, error) ||
+            !ReadOptionalString(session, "player_ulid", s.player_ulid, error) ||
+            !ReadOptionalString(session, "public_uid", s.public_uid, error) ||
+            !ReadOptionalString(session, "player_name", s.player_name, error) ||
+            !ReadOptionalString(session, "player_created_at", s.player_created_at, error) ||
+            !ReadOptionalBool(session, "seen_before", s.seen_before, error) ||
+            !ReadOptionalBool(session, "check_grant_notifications",
+                              s.check_grant_notifications, error)) {
+            return false;
+        }
+
+        const JsonValue player_id = session["player_id"];
+        if (player_id.IsUnsigned()) {
+            s.player_id = player_id.AsUInt64();
+        }
+
+        out.session = s;
+    }
+
+    return true;
 }
 
 } // namespace
@@ -83,7 +129,7 @@ struct PlayerStore::Impl {
 
     // Insertion-ordered, because `ListPlayers` promises the order they were first saved and
     // a `std::map` would reorder them.
-    std::vector<std::string>          order;
+    std::vector<std::string>            order;
     std::map<std::string, PlayerRecord> records;
 
     bool restored = false;
@@ -96,7 +142,11 @@ struct PlayerStore::Impl {
         if (!w) {
             return;
         }
-        w->SetString(kMetadataKey, JoinList(order));
+
+        JsonBuilder b;
+        b.Set("version", kFormatVersion);
+        b.SetStringArray("players", order);
+        w->SetString(kMetadataKey, b.ToJson());
     }
 
     void ReadMetadata()
@@ -111,7 +161,32 @@ struct PlayerStore::Impl {
             return;
         }
 
-        for (const std::string& ulid : SplitList(text)) {
+        Result<JsonValue> parsed = ParseJson(text);
+        if (!parsed.Ok()) {
+            return;
+        }
+
+        const JsonValue root = parsed.Value();
+        if (root.GetKind() != JsonValue::Kind::Object) {
+            return;
+        }
+
+        const JsonValue version = root["version"];
+        if (!version.IsInteger() || version.AsInt64() != kFormatVersion) {
+            return;
+        }
+
+        const JsonValue players = root["players"];
+        if (players.GetKind() != JsonValue::Kind::Array) {
+            return;
+        }
+
+        for (std::size_t i = 0; i < players.Size(); ++i) {
+            const JsonValue item = players.At(i);
+            if (item.GetKind() != JsonValue::Kind::String) {
+                continue;
+            }
+            const std::string ulid = item.AsString();
             if (std::find(order.begin(), order.end(), ulid) == order.end()) {
                 order.push_back(ulid);
             }
@@ -125,59 +200,24 @@ struct PlayerStore::Impl {
             return;
         }
 
+        std::string text;
+        if (!w->GetString(PlayerKey(ulid), text)) {
+            return;
+        }
+
+        Result<JsonValue> parsed = ParseJson(text);
+        if (!parsed.Ok()) {
+            return;
+        }
+
         PlayerRecord record;
+        if (!FromJson(parsed.Value(), record)) {
+            return;
+        }
+
+        // The key is authoritative for which player this is, so a record whose own ULID
+        // disagrees is still filed under its key rather than silently moving.
         record.player_ulid = ulid;
-
-        std::string value;
-        if (w->GetString(PlayerKey(ulid, kGuestIdentifierKey), value)) {
-            record.guest_identifier = value;
-        }
-        if (w->GetString(PlayerKey(ulid, kWhiteLabelEmailKey), value)) {
-            record.white_label_email = value;
-        }
-        if (w->GetString(PlayerKey(ulid, kWhiteLabelTokenKey), value)) {
-            record.white_label_token = value;
-        }
-
-        // The session is present only when a token was saved. A player with an identity but
-        // no token is a restored-but-not-authenticated player, which is a real state.
-        std::string token;
-        if (w->GetString(PlayerKey(ulid, kSessionTokenKey), token) && !token.empty()) {
-            Session session;
-            session.session_token = token;
-
-            if (w->GetString(PlayerKey(ulid, kPlayerIdentifierKey), value)) {
-                session.player_identifier = value;
-            }
-            if (w->GetString(PlayerKey(ulid, kPlayerUlidKey), value)) {
-                session.player_ulid = value;
-            }
-            if (w->GetString(PlayerKey(ulid, kPublicUidKey), value)) {
-                session.public_uid = value;
-            }
-            if (w->GetString(PlayerKey(ulid, kPlayerNameKey), value)) {
-                session.player_name = value;
-            }
-            if (w->GetString(PlayerKey(ulid, kPlayerCreatedAtKey), value)) {
-                session.player_created_at = value;
-            }
-
-            std::uint64_t player_id = 0;
-            if (w->GetUInt64(PlayerKey(ulid, kPlayerIdKey), player_id)) {
-                session.player_id = player_id;
-            }
-
-            bool flag = false;
-            if (w->GetBool(PlayerKey(ulid, kSeenBeforeKey), flag)) {
-                session.seen_before = flag;
-            }
-            if (w->GetBool(PlayerKey(ulid, kCheckGrantsKey), flag)) {
-                session.check_grant_notifications = flag;
-            }
-
-            record.session = session;
-        }
-
         records[ulid] = record;
     }
 
@@ -188,47 +228,9 @@ struct PlayerStore::Impl {
             return;
         }
 
-        const std::string& ulid = record.player_ulid;
-
-        if (!record.guest_identifier.empty()) {
-            w->SetString(PlayerKey(ulid, kGuestIdentifierKey), record.guest_identifier);
-        }
-        if (!record.white_label_email.empty()) {
-            w->SetString(PlayerKey(ulid, kWhiteLabelEmailKey), record.white_label_email);
-        }
-        if (!record.white_label_token.empty()) {
-            w->SetString(PlayerKey(ulid, kWhiteLabelTokenKey), record.white_label_token);
-        }
-
-        if (record.session.has_value()) {
-            const Session& s = *record.session;
-            w->SetString(PlayerKey(ulid, kSessionTokenKey), s.session_token);
-            w->SetString(PlayerKey(ulid, kPlayerIdentifierKey), s.player_identifier);
-            w->SetString(PlayerKey(ulid, kPlayerUlidKey), s.player_ulid);
-            w->SetString(PlayerKey(ulid, kPublicUidKey), s.public_uid);
-            w->SetString(PlayerKey(ulid, kPlayerNameKey), s.player_name);
-            w->SetString(PlayerKey(ulid, kPlayerCreatedAtKey), s.player_created_at);
-            w->SetUInt64(PlayerKey(ulid, kPlayerIdKey), s.player_id);
-            w->SetBool(PlayerKey(ulid, kSeenBeforeKey), s.seen_before);
-            w->SetBool(PlayerKey(ulid, kCheckGrantsKey), s.check_grant_notifications);
-        }
-    }
-
-    void EraseRecord(const std::string& ulid)
-    {
-        std::shared_ptr<IStateWriter> w = Writer();
-        if (!w) {
-            return;
-        }
-
-        const char* const fields[] = {
-            kSessionTokenKey, kPlayerIdentifierKey, kPlayerUlidKey, kPublicUidKey,
-            kPlayerNameKey,   kPlayerIdKey,         kPlayerCreatedAtKey, kSeenBeforeKey,
-            kCheckGrantsKey,  kGuestIdentifierKey,  kWhiteLabelEmailKey, kWhiteLabelTokenKey,
-        };
-        for (const char* field : fields) {
-            w->Erase(PlayerKey(ulid, field));
-        }
+        JsonBuilder b;
+        to_json(b, record);
+        w->SetString(PlayerKey(record.player_ulid), b.ToJson());
     }
 };
 
@@ -255,7 +257,7 @@ void PlayerStore::Restore()
     // The legacy flat key is deleted rather than honoured. There are no users yet, so there
     // is no migration to write - but a stale file must not resurrect a dead account.
     if (std::shared_ptr<IStateWriter> w = m_impl->Writer()) {
-        w->Erase(kLegacyGuestIdentifierKey);
+        w->Erase("guest_identifier");
     }
 }
 
@@ -300,11 +302,9 @@ void PlayerStore::ClearSession(const std::string& player_ulid)
 
     it->second.session.reset();
 
-    // The token is erased rather than blanked, so a later `LoadRecord` sees "no session"
-    // rather than "a session with an empty token".
-    if (std::shared_ptr<IStateWriter> w = m_impl->Writer()) {
-        w->Erase(PlayerKey(player_ulid, kSessionTokenKey));
-    }
+    // The whole record is rewritten without the session, so the file never holds a session
+    // with an empty token.
+    m_impl->WriteRecord(it->second);
 }
 
 void PlayerStore::Erase(const std::string& player_ulid)
@@ -318,7 +318,9 @@ void PlayerStore::Erase(const std::string& player_ulid)
         m_impl->WriteMetadata();
     }
 
-    m_impl->EraseRecord(player_ulid);
+    if (std::shared_ptr<IStateWriter> w = m_impl->Writer()) {
+        w->Erase(PlayerKey(player_ulid));
+    }
 }
 
 std::string PlayerStore::SessionToken(const std::string& player_ulid) const

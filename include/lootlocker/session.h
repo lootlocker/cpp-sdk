@@ -59,4 +59,10 @@ static_assert(sizeof(Session::player_id) == 8 && !std::is_floating_point<decltyp
 //     display and notification hints, and the API omits them on some auth paths.
 Result<Empty> from_json(const JsonValue& j, Session& out);
 
+// Serialises a session. Declared here so the `JsonBuilder::Set` template can find it by ADL
+// at the point of instantiation - a definition later in the same translation unit is too
+// late for a template that is instantiated before it.
+class JsonBuilder;
+void to_json(JsonBuilder& b, const Session& s);
+
 } // namespace lootlocker
