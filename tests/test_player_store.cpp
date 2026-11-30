@@ -336,6 +336,69 @@ void TestNullWriter()
     CHECK_EQ_INT(static_cast<long long>(fresh.ListPlayers().size()), 0);
 }
 
+// One write per player, not one per field.
+//
+// The flat-key layout made a separate `SetString` call per field, and `FileStateWriter`
+// rewrites the whole file on every write - so saving one player was twelve full rewrites and
+// a crash between any two left a half-written record.
+void TestOneWritePerPlayer()
+{
+    std::shared_ptr<RecordingWriter> writer = std::make_shared<RecordingWriter>();
+    PlayerStore store(writer);
+
+    PlayerRecord record;
+    record.player_ulid      = "ULID1";
+    record.session          = MakeSession("ULID1", "tok-1");
+    record.guest_identifier = "guest-1";
+    store.Save(record);
+
+    // Two writes: the metadata record, then the player record. Not twelve.
+    CHECK_EQ_INT(static_cast<long long>(writer->writes.size()), 2);
+    if (writer->writes.size() == 2) {
+        CHECK_EQ(writer->writes[0], "players");
+        CHECK_EQ(writer->writes[1], "player_ULID1");
+    }
+}
+
+// The record carries a format version, so a future layout change can be migrated rather than
+// guessed at.
+void TestRecordCarriesVersion()
+{
+    TempFile file("version");
+    std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+
+    PlayerStore store(writer);
+
+    PlayerRecord record;
+    record.player_ulid = "ULID1";
+    record.session     = MakeSession("ULID1", "tok-1");
+    store.Save(record);
+
+    std::string text;
+    CHECK(writer->GetString("player_ULID1", text));
+    CHECK(text.find("\"version\":1") != std::string::npos);
+}
+
+// A record from a future version is skipped rather than half-loaded.
+void TestUnknownVersionIsSkipped()
+{
+    TempFile file("future");
+
+    {
+        std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+        writer->SetString("players", R"({"version":1,"players":["ULID1"]})");
+        writer->SetString("player_ULID1", R"({"version":99,"player_ulid":"ULID1"})");
+    }
+
+    std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+    PlayerStore store(writer);
+    store.Restore();
+
+    // Listed, because the metadata names it, but not loaded.
+    CHECK_EQ_INT(static_cast<long long>(store.ListPlayers().size()), 1);
+    CHECK(store.Find("ULID1") == nullptr);
+}
+
 // --- the client surface ----------------------------------------------------
 
 Config MakeConfig()
@@ -419,6 +482,9 @@ int main()
     TestSurvivesRestart();
     TestTwoPlayers();
     TestMetadataIsWrittenFirst();
+    TestOneWritePerPlayer();
+    TestRecordCarriesVersion();
+    TestUnknownVersionIsSkipped();
     TestIdentityWithoutSession();
     TestClearSessionKeepsIdentity();
     TestErase();
