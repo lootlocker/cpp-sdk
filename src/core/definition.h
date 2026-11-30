@@ -220,7 +220,7 @@ struct DefinitionTraits {
 // it is a request the server rejects and no definition should have to remember.
 template <typename Def>
 RequestId Send(Client& client, const typename Def::Request& request,
-               ResponseCallback<Def> on_done)
+               const std::string& player_ulid, ResponseCallback<Def> on_done)
 {
     // Instantiate the contract checks. Without this the `static_assert`s in
     // `DefinitionTraits` are never evaluated, so a definition missing `kMethod` fails later
@@ -228,14 +228,11 @@ RequestId Send(Client& client, const typename Def::Request& request,
     static_assert(sizeof(DefinitionTraits<Def>) > 0, "the definition is incomplete");
 
     PendingRequest pending;
-    pending.method  = Def::kMethod;
-    pending.url     = BuildUrl<Def>(client, request);
-    pending.headers = BuildDefaultHeaders(client);
-    pending.body    = BuildBody(request);
-
-    // The definition says whether this request is authenticated. An authentication request
-    // is not, so it must not carry a token - and a stale one from a previous session has no
-    // business being sent to it.
+    pending.method         = Def::kMethod;
+    pending.url            = BuildUrl<Def>(client, request);
+    pending.headers        = BuildDefaultHeaders(client);
+    pending.body           = BuildBody(request);
+    pending.player_ulid    = player_ulid;
     pending.requires_session = RequiresSession<Def>::value;
 
     if (!pending.body.empty()) {
@@ -322,6 +319,17 @@ RequestId Send(Client& client, const typename Def::Request& request,
 
             on_done(Result<typename Def::Response>::Ok(std::move(response), completion.body));
         });
+}
+
+// The game-scoped overload: no player, so no session token is attached.
+//
+// Declared after the player-scoped one because it delegates to it, and a template cannot
+// call a function that is not yet declared.
+template <typename Def>
+RequestId Send(Client& client, const typename Def::Request& request,
+               ResponseCallback<Def> on_done)
+{
+    return Send<Def>(client, request, std::string(), std::move(on_done));
 }
 
 } // namespace core

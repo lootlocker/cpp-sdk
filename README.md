@@ -384,15 +384,33 @@ cost of choosing not to persist.
 
 ## Persistence
 
-The SDK remembers a session between launches through a `IStateWriter`. The default writes one
+The SDK remembers sessions between launches through an `IStateWriter`. The default writes one
 file next to the game; a console or an engine injects its own.
 
+**State is per-player, keyed by ULID** (D29). A flat key cannot represent two players in one
+process, so the store keeps a metadata record naming the saved players plus one record per
+player.
+
 ```cpp
-// The default: one file, next to the game. Constructed lazily, on first use, so a client
-// that never persists anything performs no file I/O.
 lootlocker::Config config;
 config.domain_key = "your-domain";
 
+lootlocker::Client ll(config);
+
+// Explicit, not implicit on construction: the SDK reads no file on its own (D9).
+ll.RestoreSession();
+
+for (const std::string& ulid : ll.ListCachedPlayers()) {
+    if (lootlocker::Optional<lootlocker::Session> s = ll.GetCachedSession(ulid)) {
+        std::printf("%s: %s\n", ulid.c_str(), s->player_name.c_str());
+    }
+}
+```
+
+A restored player has an identity but no session until it authenticates again, which is why
+`GetCachedSession` returns `Optional` rather than a reference.
+
+```cpp
 // Or your own store, for a console's save-data API or an engine's settings.
 //
 // Keep the shared_ptr alive for as long as the client uses it: the client holds a weak_ptr,

@@ -532,7 +532,7 @@ bool Executor::Update()
             // an auth bug. A definition that is itself an authentication request opts out,
             // because an authentication request is not an authenticated request.
             if (entry.request.requires_session && m_session_token) {
-                const std::string token = m_session_token();
+                const std::string token = m_session_token(entry.request.player_ulid);
                 if (!token.empty()) {
                     request.headers.Set("x-session-token", token);
                 }

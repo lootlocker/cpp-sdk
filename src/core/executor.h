@@ -44,6 +44,11 @@ struct PendingRequest {
     // Whether the executor should attach `x-session-token` when it sends this. False for an
     // authentication request, which is not an authenticated request by definition.
     bool requires_session = true;
+
+    // Which player's session to attach (D29). Empty means "no session" - a game-scoped
+    // request. The facade fills this from its own member, so the definition layer stays
+    // unchanged: `Send` still takes a `Client&`, and the player context travels here.
+    std::string player_ulid;
 };
 
 // The outcome of one request, delivered exactly once.
@@ -86,15 +91,17 @@ struct ExecutorSettings {
     Clock* clock = nullptr;
 
     // Supplies the session token to send as `x-session-token`, or an empty string when there
-    // is no session.
+    // is no session for that player.
+    //
+    // **Keyed by player** (D29). A client-wide callback would send the first player's token
+    // for the second player's request, which is a silent wrong-player bug.
     //
     // A callback rather than a string, because the token changes when a session starts or
     // ends and the executor must see the current one at send time, not the one that existed
-    // when the request was queued. A queued request that starts after a session begins
-    // should carry the new token.
+    // when the request was queued.
     //
     // Empty means "no session support", which is what a test that does not care gets.
-    std::function<std::string()> session_token;
+    std::function<std::string(const std::string&)> session_token;
 
     std::weak_ptr<Logger> logger;
 
@@ -207,7 +214,7 @@ private:
     std::weak_ptr<IHttpTransport>  m_transport;
     Clock&                         m_clock;
     std::weak_ptr<Logger>          m_logger;
-    std::function<std::string()>   m_session_token;
+    std::function<std::string(const std::string&)> m_session_token;
 
     std::int64_t m_last_tick_ms = 0;
     bool         m_has_ticked = false;
