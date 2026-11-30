@@ -143,6 +143,7 @@ add_library(lootlocker_core STATIC
     src/core/rate_limiter.cpp
     src/core/json.cpp
     src/core/platform.cpp
+    src/core/player_store.cpp
     src/core/query_parameters.cpp
     src/core/session.cpp
     src/core/state_writer.cpp

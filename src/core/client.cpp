@@ -8,6 +8,7 @@
 #include "clock.h"
 #include "executor.h"
 #include "optional.h"
+#include "player_store.h"
 
 #include <cstdio>
 #include <random>
@@ -39,9 +40,10 @@ struct Client::Impl {
     mutable std::shared_ptr<IStateWriter> default_state_writer;
     std::weak_ptr<IStateWriter>           state_writer;
 
-    // The session, if one has been started. `Optional` because a client that has not
-    // authenticated has no session, and a default-constructed `Session` would be a lie.
-    core::Optional<Session> session;
+    // The per-player state store (D8, D29). Owns the session and identity for every player
+    // this client knows about, and is the single source of truth the executor reads a token
+    // from at send time.
+    std::unique_ptr<core::PlayerStore> players;
 
     // The writer to use, constructing the default on first call.
     std::shared_ptr<IStateWriter> ResolveStateWriter() const
@@ -140,6 +142,10 @@ Client::Client(const Config& config) : m_impl(new Impl())
     // anything must perform no file I/O, which is what keeps "no implicit config" true (D9).
     m_impl->state_writer = config.state_writer;
 
+    // The store is constructed with the writer, but does not read anything until
+    // `RestoreSession()` is called - same reasoning (D9).
+    m_impl->players.reset(new core::PlayerStore(m_impl->state_writer));
+
     core::ExecutorSettings settings;
     settings.queue = config.queue;
     // An invalid config means the policy was never validated, so it must not reach the
@@ -160,12 +166,12 @@ Client::Client(const Config& config) : m_impl(new Impl())
     // The session token is read at send time, so a request queued before a session starts
     // still carries the token once it is sent. Captured by pointer to the impl, which
     // outlives the executor because the executor is a member of it.
+    //
+    // **Keyed by player** (D29): with several players a client-wide lookup would send the
+    // first player's token for the second player's request.
     Impl* impl = m_impl.get();
-    settings.session_token = [impl]() -> std::string {
-        if (!impl->session.has_value()) {
-            return std::string();
-        }
-        return impl->session->session_token;
+    settings.session_token = [impl](const std::string& player_ulid) -> std::string {
+        return impl->players->SessionToken(player_ulid);
     };
 
     m_impl->executor.reset(new core::Executor(settings));
@@ -225,7 +231,14 @@ std::weak_ptr<IStateWriter> Client::GetStateWriter() const
 
 bool Client::HasSession() const
 {
-    return m_impl->session.has_value();
+    // The "current" session is the one for the most recently saved player, which is what a
+    // single-player game means by "my session". A multi-player game asks by ULID.
+    const std::vector<std::string> players = m_impl->players->ListPlayers();
+    if (players.empty()) {
+        return false;
+    }
+    return m_impl->players->Find(players.back()) != nullptr &&
+           m_impl->players->Find(players.back())->session.has_value();
 }
 
 const Session& Client::GetSession() const
@@ -233,17 +246,70 @@ const Session& Client::GetSession() const
     // A precondition violation rather than an exception (D7). The alternative - returning a
     // default-constructed `Session` - would hand the caller an empty token and let the
     // failure surface as a confusing 401 instead of here.
-    return *m_impl->session;
+    //
+    // The null check is not defensive padding: `HasSession()` is the documented guard, and a
+    // caller that skips it gets a crash rather than a silent empty session. That is the
+    // contract, and it is the same one `Result::Value()` has.
+    const std::vector<std::string> players = m_impl->players->ListPlayers();
+    const core::PlayerRecord* record =
+        players.empty() ? nullptr : m_impl->players->Find(players.back());
+    return *record->session;
 }
 
 void Client::SetSession(const Session& session)
 {
-    m_impl->session = session;
+    core::PlayerRecord record;
+    record.player_ulid = session.player_ulid;
+    record.session     = session;
+
+    // A session with no ULID cannot be keyed, so it is stored under an empty ULID rather
+    // than dropped. Dropping it would make `SetSession` silently do nothing, which is worse
+    // than a key that a real player will never collide with.
+    if (record.player_ulid.empty()) {
+        record.player_ulid = std::string();
+    }
+
+    // Preserve the guest identifier if one is already stored, so setting a session does not
+    // wipe the thing guest continuity depends on.
+    if (const core::PlayerRecord* existing = m_impl->players->Find(session.player_ulid)) {
+        record.guest_identifier  = existing->guest_identifier;
+        record.white_label_email = existing->white_label_email;
+        record.white_label_token = existing->white_label_token;
+    }
+
+    m_impl->players->Save(record);
 }
 
 void Client::ClearSession()
 {
-    m_impl->session.reset();
+    const std::vector<std::string> players = m_impl->players->ListPlayers();
+    if (!players.empty()) {
+        m_impl->players->ClearSession(players.back());
+    }
+}
+
+void Client::RestoreSession()
+{
+    m_impl->players->Restore();
+}
+
+std::vector<std::string> Client::ListCachedPlayers() const
+{
+    return m_impl->players->ListPlayers();
+}
+
+Optional<Session> Client::GetCachedSession(const std::string& player_ulid) const
+{
+    const core::PlayerRecord* record = m_impl->players->Find(player_ulid);
+    if (record == nullptr || !record->session.has_value()) {
+        return Optional<Session>();
+    }
+    return record->session;
+}
+
+std::string Client::GetSessionToken(const std::string& player_ulid) const
+{
+    return m_impl->players->SessionToken(player_ulid);
 }
 
 namespace core {

@@ -2,21 +2,29 @@
 
 // The client (D5, D20). The only object an adopter owns.
 //
-// It is not a singleton, it starts no thread, and it exposes no feature methods: modules
-// are namespaces of free functions that take it (D19). Constructing one starts nothing;
-// requests move only when someone calls `Update()`.
+// It is not a singleton, it starts no thread, and it exposes no player-scoped feature
+// methods: those live on `Player` (D29). What stays here is what is game-scoped - the pump,
+// the seams, the event system, and the per-player state store. Constructing one starts
+// nothing; requests move only when someone calls `Update()`.
 
 #include <lootlocker/config.h>
 #include <lootlocker/result.h>
 #include <lootlocker/session.h>
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace lootlocker {
 
 class Client;
 class IStateWriter;
+
+// `Optional<T>` is `std::optional` behind our own name, so the type can change later without
+// a breaking change (D1).
+template <typename T>
+using Optional = std::optional<T>;
 
 namespace core {
 class Executor;
@@ -100,8 +108,8 @@ public:
     // The session, if one has been started.
     //
     // Returns a reference to the client's own copy rather than a value, so a per-frame read
-    // costs nothing. `HasSession()` is the cheap check; `Session()` is only valid when it is
-    // true.
+    // costs nothing. `HasSession()` is the cheap check; `GetSession()` is only valid when it
+    // is true.
     bool HasSession() const;
 
     // Precondition: `HasSession()`. Dereferencing without checking is a precondition
@@ -111,13 +119,34 @@ public:
     // Sets the session directly, without a network call.
     //
     // For a game that restores a session from its own storage, and for a test. The SDK does
-    // not call this itself: `auth::StartGuestSession` sets the session when the response
-    // arrives.
+    // not call this itself: `auth::AuthenticateGuestPlayer` sets the session when the
+    // response arrives.
     void SetSession(const Session& session);
 
     // Clears the session. Does not call the API - `auth::EndSession` is the call that ends
     // a session server-side.
     void ClearSession();
+
+    // --- per-player state (D8, D29) ----------------------------------------
+
+    // Reads the persisted players from the state writer.
+    //
+    // **Explicit, not implicit on construction**, because D9 says the SDK reads no file on
+    // its own. Call it once at startup. Calling it twice is a no-op.
+    void RestoreSession();
+
+    // The ULIDs this client knows about, in the order they were first saved.
+    std::vector<std::string> ListCachedPlayers() const;
+
+    // A player's session, or `Optional` empty when the player is unknown or has no session.
+    //
+    // `Optional` rather than a reference because a restored player has an identity but no
+    // token until it authenticates again - a state a bare reference cannot represent.
+    Optional<Session> GetCachedSession(const std::string& player_ulid) const;
+
+    // The session token for a player, or empty when it has none. This is what the executor
+    // reads at send time.
+    std::string GetSessionToken(const std::string& player_ulid) const;
 
 private:
     // The correct form: the function is declared in `core` above, so the friend
