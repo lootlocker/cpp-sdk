@@ -15,6 +15,7 @@
 #include <lootlocker/json_value.h>
 #include <lootlocker/request_id.h>
 #include <lootlocker/result.h>
+#include <lootlocker/session.h>
 
 #include "definition.h"
 #include "query_parameters.h"
@@ -135,6 +136,7 @@ using lootlocker::ListBroadcastsRequest;
 using lootlocker::ListBroadcastsResponse;
 using lootlocker::RequestId;
 using lootlocker::Result;
+using lootlocker::Session;
 using lootlocker::core::ListBroadcastsDef;
 
 // --- helpers ---------------------------------------------------------------
@@ -479,6 +481,10 @@ struct GuestSessionDef {
     static constexpr const char* kMethod = "POST";
     static constexpr const char* kPath   = "/game/v2/session/guest";
 
+    // An authentication request is not an authenticated request, so it opts out of the
+    // session token.
+    static constexpr bool kRequiresSession = false;
+
     using Request  = GuestSessionRequest;
     using Response = GuestSessionResponse;
 
@@ -495,6 +501,65 @@ namespace {
 using lootlocker::GuestSessionRequest;
 using lootlocker::GuestSessionResponse;
 using lootlocker::core::GuestSessionDef;
+
+// The 3-arg overload attaches the current player's token, not an empty ULID.
+//
+// **This is the test the first version was missing.** The overload delegated with an empty
+// ULID, so every `requires_session` request written against the established call shape went
+// out unauthenticated - a silent 401 that looks like an auth bug. The sabotage that reverted
+// the fix passed the whole suite, because nothing exercised this overload with a session.
+void TestCurrentPlayerOverloadAttachesToken()
+{
+    Fixture f;
+
+    Session session;
+    session.session_token = "tok-current";
+    session.player_ulid   = "ULID1";
+    f.client->SetSession(session);
+
+    ListBroadcastsRequest request;
+    request.limit = 1;
+
+    lootlocker::core::Send<ListBroadcastsDef>(*f.client, request,
+                                              [](Result<ListBroadcastsResponse>) {});
+    f.client->Update();
+
+    const IHttpTransport::Request* sent = f.Sent();
+    CHECK(sent != nullptr);
+    if (sent == nullptr) {
+        return;
+    }
+
+    std::string value;
+    CHECK(sent->headers.Get("x-session-token", value));
+    CHECK_EQ(value, "tok-current");
+}
+
+// A game-scoped definition sends no token even when a session exists, because it opts out
+// with `kRequiresSession = false` - the ULID only says *whose* token to attach.
+void TestGameScopedDefinitionSendsNoToken()
+{
+    Fixture f;
+
+    Session session;
+    session.session_token = "tok-current";
+    session.player_ulid   = "ULID1";
+    f.client->SetSession(session);
+
+    lootlocker::core::Send<lootlocker::core::GuestSessionDef>(
+        *f.client, lootlocker::core::GuestSessionDef::Request(),
+        [](Result<GuestSessionResponse>) {});
+    f.client->Update();
+
+    const IHttpTransport::Request* sent = f.Sent();
+    CHECK(sent != nullptr);
+    if (sent == nullptr) {
+        return;
+    }
+
+    CHECK(!sent->headers.Has("x-session-token"));
+}
+
 
 // A POST carries the serialised body and a JSON content type.
 void TestRequestBodyIsSent()
@@ -789,6 +854,8 @@ int main()
     TestTypedWrapperReturnsExecutorId();
     TestDefinitionBuildsTheRequest();
     TestDefaultHeaders();
+    TestCurrentPlayerOverloadAttachesToken();
+    TestGameScopedDefinitionSendsNoToken();
     TestSuccessfulDecode();
     TestMalformedBody();
     TestWrongShapeIsAnError();

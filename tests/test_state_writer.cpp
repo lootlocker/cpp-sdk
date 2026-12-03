@@ -7,8 +7,10 @@
 #include <lootlocker/client.h>
 #include <lootlocker/config.h>
 #include <lootlocker/fake_http_transport.h>
+#include <lootlocker/session.h>
 #include <lootlocker/state_writer.h>
 
+#include "player_store.h"
 #include "test_harness.h"
 
 #include <clocale>
@@ -23,6 +25,8 @@ using lootlocker::Config;
 using lootlocker::FileStateWriter;
 using lootlocker::NullStateWriter;
 using lootlocker::IStateWriter;
+using lootlocker::Session;
+using lootlocker::core::PlayerStore;
 
 // A scratch file that removes itself, so a failing test does not leave state behind for the
 // next run to trip over.
@@ -383,6 +387,50 @@ void TestSetStateWriterAtRuntime()
     CHECK(in_use.get() == replacement.get());
 }
 
+// The store follows the client's writer, not a snapshot of it.
+//
+// **This is the test the first version was missing.** `TestSetStateWriterAtRuntime` only
+// checked `GetStateWriter()`, which resolves per call and so passes whether or not the store
+// captured the handle. The store is what actually persists a session, so a store attached to
+// the writer that existed at construction silently writes nowhere after a swap - and no test
+// noticed, because none of them saved a session after swapping.
+void TestStoreFollowsWriterSwap()
+{
+    TempFile first_file("swap-first");
+    TempFile second_file("swap-second");
+
+    std::shared_ptr<FileStateWriter> first = std::make_shared<FileStateWriter>(first_file.path);
+    std::shared_ptr<FileStateWriter> second = std::make_shared<FileStateWriter>(second_file.path);
+
+    Client client(MakeConfig());
+    client.SetStateWriter(first);
+
+    Session session;
+    session.session_token = "tok-1";
+    session.player_ulid   = "ULID1";
+    client.SetSession(session);
+
+    CHECK(first->Has("player_ULID1"));
+    CHECK(!second->Has("player_ULID1"));
+
+    // Swap, then save again. The second writer must receive it.
+    client.SetStateWriter(second);
+
+    Session updated;
+    updated.session_token = "tok-2";
+    updated.player_ulid   = "ULID2";
+    client.SetSession(updated);
+
+    CHECK(second->Has("player_ULID2"));
+    CHECK(!first->Has("player_ULID2"));
+
+    // And the store reads through the new writer too, not the one it was built with.
+    std::shared_ptr<FileStateWriter> reopened = std::make_shared<FileStateWriter>(second_file.path);
+    PlayerStore reloaded([reopened]() -> std::shared_ptr<IStateWriter> { return reopened; });
+    reloaded.Restore();
+    CHECK(reloaded.Find("ULID2") != nullptr);
+}
+
 // An empty or dead writer falls back to the default rather than leaving the client with
 // nothing. A game that wants no persistence injects a `NullStateWriter` explicitly, which is
 // a different statement from "I forgot".
@@ -453,6 +501,7 @@ int main()
     TestClientUsesInjectedWriter();
     TestClientWorksWithNullWriter();
     TestSetStateWriterAtRuntime();
+    TestStoreFollowsWriterSwap();
     TestSetStateWriterFallsBackWhenEmpty();
     TestDoubleIsLocaleIndependent();
     return testing::Report();

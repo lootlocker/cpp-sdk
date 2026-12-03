@@ -57,6 +57,13 @@ Session MakeSession(const std::string& ulid, const std::string& token)
     return s;
 }
 
+// Wraps a writer in the resolver the store takes. The store resolves per call rather than
+// capturing the handle, so a test that swaps the writer sees the swap - which is the point.
+PlayerStore::WriterResolver Resolver(std::shared_ptr<IStateWriter> writer)
+{
+    return [writer]() -> std::shared_ptr<IStateWriter> { return writer; };
+}
+
 // --- the store -------------------------------------------------------------
 
 void TestSaveAndFind()
@@ -64,7 +71,7 @@ void TestSaveAndFind()
     TempFile file("save");
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
 
-    PlayerStore store(writer);
+    PlayerStore store(Resolver(writer));
 
     PlayerRecord record;
     record.player_ulid      = "ULID1";
@@ -90,7 +97,7 @@ void TestSurvivesRestart()
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        PlayerStore store(writer);
+        PlayerStore store(Resolver(writer));
 
         PlayerRecord record;
         record.player_ulid      = "ULID1";
@@ -101,7 +108,7 @@ void TestSurvivesRestart()
 
     // A new store, as if the game restarted.
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-    PlayerStore store(writer);
+    PlayerStore store(Resolver(writer));
     store.Restore();
 
     const std::vector<std::string> players = store.ListPlayers();
@@ -137,7 +144,7 @@ void TestTwoPlayers()
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
 
     {
-        PlayerStore store(writer);
+        PlayerStore store(Resolver(writer));
 
         PlayerRecord one;
         one.player_ulid = "ULID1";
@@ -151,7 +158,7 @@ void TestTwoPlayers()
     }
 
     std::shared_ptr<FileStateWriter> reopened = std::make_shared<FileStateWriter>(file.path);
-    PlayerStore store(reopened);
+    PlayerStore store(Resolver(reopened));
     store.Restore();
 
     const std::vector<std::string> players = store.ListPlayers();
@@ -193,7 +200,7 @@ public:
 void TestMetadataIsWrittenFirst()
 {
     std::shared_ptr<RecordingWriter> writer = std::make_shared<RecordingWriter>();
-    PlayerStore store(writer);
+    PlayerStore store(Resolver(writer));
 
     PlayerRecord record;
     record.player_ulid = "ULID1";
@@ -216,7 +223,7 @@ void TestIdentityWithoutSession()
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
 
     {
-        PlayerStore store(writer);
+        PlayerStore store(Resolver(writer));
 
         PlayerRecord record;
         record.player_ulid      = "ULID1";
@@ -225,7 +232,7 @@ void TestIdentityWithoutSession()
     }
 
     std::shared_ptr<FileStateWriter> reopened = std::make_shared<FileStateWriter>(file.path);
-    PlayerStore store(reopened);
+    PlayerStore store(Resolver(reopened));
     store.Restore();
 
     const PlayerRecord* found = store.Find("ULID1");
@@ -243,7 +250,7 @@ void TestClearSessionKeepsIdentity()
     TempFile file("clear");
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
 
-    PlayerStore store(writer);
+    PlayerStore store(Resolver(writer));
 
     PlayerRecord record;
     record.player_ulid      = "ULID1";
@@ -262,7 +269,7 @@ void TestClearSessionKeepsIdentity()
 
     // And it survives a reload as "no session", not "a session with an empty token".
     std::shared_ptr<FileStateWriter> reopened = std::make_shared<FileStateWriter>(file.path);
-    PlayerStore reloaded(reopened);
+    PlayerStore reloaded(Resolver(reopened));
     reloaded.Restore();
 
     const PlayerRecord* after = reloaded.Find("ULID1");
@@ -273,12 +280,98 @@ void TestClearSessionKeepsIdentity()
     }
 }
 
+// A session with no ULID is stored under an empty key rather than dropped, and that key
+// survives a restart.
+//
+// The metadata list is a JSON array precisely so an empty entry round-trips: a delimited
+// string would have written an empty item and dropped it on read, so the session would be
+// visible only until the game restarted.
+void TestEmptyUlidSurvivesRestart()
+{
+    TempFile file("empty-ulid");
+
+    {
+        std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+        PlayerStore store(Resolver(writer));
+
+        PlayerRecord record;
+        record.player_ulid = std::string();
+        record.session     = MakeSession(std::string(), "tok-anon");
+        store.Save(record);
+    }
+
+    std::shared_ptr<FileStateWriter> reopened = std::make_shared<FileStateWriter>(file.path);
+    PlayerStore store(Resolver(reopened));
+    store.Restore();
+
+    const std::vector<std::string> players = store.ListPlayers();
+    CHECK_EQ_INT(static_cast<long long>(players.size()), 1);
+    if (players.size() != 1) {
+        return;
+    }
+    CHECK(players[0].empty());
+
+    const PlayerRecord* found = store.Find(std::string());
+    CHECK(found != nullptr);
+    if (found != nullptr) {
+        CHECK(found->session.has_value());
+        if (found->session.has_value()) {
+            CHECK_EQ(found->session->session_token, "tok-anon");
+        }
+    }
+    CHECK_EQ(store.SessionToken(std::string()), "tok-anon");
+}
+
+// The active player is the most recently saved or updated one, not the last in first-save
+// order.
+//
+// Saving ULID1, then ULID2, then updating ULID1 leaves the order as `[ULID1, ULID2]`, so
+// `back()` would still name ULID2 even though ULID1 is the player that was just
+// authenticated.
+void TestActivePlayerFollowsUpdates()
+{
+    TempFile file("active");
+    std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+
+    PlayerStore store(Resolver(writer));
+
+    PlayerRecord first;
+    first.player_ulid = "ULID1";
+    first.session     = MakeSession("ULID1", "tok-1");
+    store.Save(first);
+    CHECK(store.ActivePlayer().has_value() && *store.ActivePlayer() == "ULID1");
+
+    PlayerRecord second;
+    second.player_ulid = "ULID2";
+    second.session     = MakeSession("ULID2", "tok-2");
+    store.Save(second);
+    CHECK(store.ActivePlayer().has_value() && *store.ActivePlayer() == "ULID2");
+
+    // Updating the first player makes it active again, without moving it in the order.
+    first.session = MakeSession("ULID1", "tok-1b");
+    store.Save(first);
+    CHECK(store.ActivePlayer().has_value() && *store.ActivePlayer() == "ULID1");
+
+    const std::vector<std::string> players = store.ListPlayers();
+    CHECK_EQ_INT(static_cast<long long>(players.size()), 2);
+    if (players.size() == 2) {
+        CHECK_EQ(players[0], "ULID1");
+        CHECK_EQ(players[1], "ULID2");
+    }
+
+    // And the active player survives a restart.
+    std::shared_ptr<FileStateWriter> reopened = std::make_shared<FileStateWriter>(file.path);
+    PlayerStore reloaded(Resolver(reopened));
+    reloaded.Restore();
+    CHECK(reloaded.ActivePlayer().has_value() && *reloaded.ActivePlayer() == "ULID1");
+}
+
 void TestErase()
 {
     TempFile file("erase");
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
 
-    PlayerStore store(writer);
+    PlayerStore store(Resolver(writer));
 
     PlayerRecord record;
     record.player_ulid = "ULID1";
@@ -291,27 +384,36 @@ void TestErase()
     CHECK_EQ_INT(static_cast<long long>(store.ListPlayers().size()), 0);
 
     std::shared_ptr<FileStateWriter> reopened = std::make_shared<FileStateWriter>(file.path);
-    PlayerStore reloaded(reopened);
+    PlayerStore reloaded(Resolver(reopened));
     reloaded.Restore();
     CHECK(reloaded.Find("ULID1") == nullptr);
 }
 
-// The legacy flat key is deleted rather than honoured: a stale file must not resurrect a
-// dead account.
-void TestLegacyKeyIsDeleted()
+// The flat `guest_identifier` key is live state, not a legacy key to delete.
+//
+// An earlier version erased it on restore, which broke guest continuity outright: the next
+// launch generated a new identifier and created a new account even though the session record
+// had been restored. The key is what the next guest start reads, so it must survive.
+void TestLegacyKeyIsKept()
 {
     TempFile file("legacy");
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        writer->SetString("guest_identifier", "stale-account");
+        writer->SetString("guest_identifier", "staged-account");
     }
 
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-    PlayerStore store(writer);
+    PlayerStore store(Resolver(writer));
     store.Restore();
 
-    CHECK(!writer->Has("guest_identifier"));
+    CHECK(writer->Has("guest_identifier"));
+
+    std::string staged;
+    CHECK(writer->GetString("guest_identifier", staged));
+    CHECK_EQ(staged, "staged-account");
+
+    // And it is not a player: the metadata list is what says which records exist.
     CHECK_EQ_INT(static_cast<long long>(store.ListPlayers().size()), 0);
 }
 
@@ -319,7 +421,7 @@ void TestLegacyKeyIsDeleted()
 void TestNullWriter()
 {
     std::shared_ptr<NullStateWriter> writer = std::make_shared<NullStateWriter>();
-    PlayerStore store(writer);
+    PlayerStore store(Resolver(writer));
 
     PlayerRecord record;
     record.player_ulid = "ULID1";
@@ -331,7 +433,7 @@ void TestNullWriter()
     CHECK_EQ(store.SessionToken("ULID1"), "tok-1");
 
     // But a fresh store sees nothing.
-    PlayerStore fresh(writer);
+    PlayerStore fresh(Resolver(writer));
     fresh.Restore();
     CHECK_EQ_INT(static_cast<long long>(fresh.ListPlayers().size()), 0);
 }
@@ -344,7 +446,7 @@ void TestNullWriter()
 void TestOneWritePerPlayer()
 {
     std::shared_ptr<RecordingWriter> writer = std::make_shared<RecordingWriter>();
-    PlayerStore store(writer);
+    PlayerStore store(Resolver(writer));
 
     PlayerRecord record;
     record.player_ulid      = "ULID1";
@@ -367,7 +469,7 @@ void TestRecordCarriesVersion()
     TempFile file("version");
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
 
-    PlayerStore store(writer);
+    PlayerStore store(Resolver(writer));
 
     PlayerRecord record;
     record.player_ulid = "ULID1";
@@ -391,7 +493,7 @@ void TestUnknownVersionIsSkipped()
     }
 
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-    PlayerStore store(writer);
+    PlayerStore store(Resolver(writer));
     store.Restore();
 
     // Listed, because the metadata names it, but not loaded.
@@ -416,7 +518,7 @@ void TestClientRestore()
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        PlayerStore store(writer);
+        PlayerStore store(Resolver(writer));
 
         PlayerRecord record;
         record.player_ulid = "ULID1";
@@ -452,7 +554,7 @@ void TestRestoreIsExplicit()
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        PlayerStore store(writer);
+        PlayerStore store(Resolver(writer));
 
         PlayerRecord record;
         record.player_ulid = "ULID1";
@@ -487,8 +589,10 @@ int main()
     TestUnknownVersionIsSkipped();
     TestIdentityWithoutSession();
     TestClearSessionKeepsIdentity();
+    TestEmptyUlidSurvivesRestart();
+    TestActivePlayerFollowsUpdates();
     TestErase();
-    TestLegacyKeyIsDeleted();
+    TestLegacyKeyIsKept();
     TestNullWriter();
     TestClientRestore();
     TestRestoreIsExplicit();

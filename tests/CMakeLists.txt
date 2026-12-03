@@ -75,9 +75,12 @@ target_link_libraries(test_definition PRIVATE LootLocker::core lootlocker_compil
 target_include_directories(test_definition PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME definition COMMAND test_definition)
 
-# The StateWriter seam (T12a). Public surface, so no `src/` include path is needed.
+# The StateWriter seam (T12a). Public surface, so no `src/` include path is needed - except
+# for the store-follows-the-writer test, which reaches the store because that is what actually
+# persists a session.
 add_executable(test_state_writer test_state_writer.cpp)
 target_link_libraries(test_state_writer PRIVATE LootLocker::core lootlocker_compile_options)
+target_include_directories(test_state_writer PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME state_writer COMMAND test_state_writer)
 
 # The per-player state store (T12b). `src/core` is on the include path because the store is

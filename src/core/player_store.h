@@ -19,12 +19,30 @@
 
 #include "optional.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace lootlocker {
 namespace core {
+
+// The key holding the guest identifier to send on the *next* guest authentication.
+//
+// **Flat, not per-player, and that is not an oversight.** The identifier is chosen before
+// the request is sent, and the player's ULID is not known until the response arrives - so
+// there is no record to key it by yet. It is the staging value, and it must survive a
+// restart: a crash between sending and receiving would otherwise lose the identifier and
+// orphan the account the server just created.
+//
+// Once the session arrives, `Client::SetSession` copies it into the player's record, where
+// it lives alongside the identity it belongs to. The two are the same value for the active
+// guest, and neither can be derived from the other: this one exists before the ULID does.
+//
+// **It is live state, not a legacy key to delete.** An earlier version erased it on restore,
+// which broke guest continuity outright: the next launch generated a new identifier and
+// created a new account.
+extern const char* const kGuestIdentifierKey;
 
 // What the store knows about one player.
 //
@@ -49,9 +67,20 @@ struct PlayerRecord {
 // which is what keeps the seam meaningful.
 class PlayerStore {
 public:
-    // `writer` is held weakly, because the adopter owns it (D8). A dead writer means the
-    // store degrades to in-memory rather than failing.
-    explicit PlayerStore(std::weak_ptr<IStateWriter> writer);
+    // Supplies the writer to use, resolved at every read and write.
+    //
+    // **A resolver, not a captured `weak_ptr`.** The client's writer is a `weak_ptr` that
+    // falls back to a lazily constructed `FileStateWriter`, and `SetStateWriter()` may
+    // replace it at any time. A store that captured the handle once would be attached to
+    // whatever existed at construction - an empty handle when nothing was injected, or a
+    // dead one after the adopter's writer expired - so `SetSession` and `RestoreSession`
+    // would silently do nothing. Resolving per call is what makes the store follow the
+    // client's writer rather than a snapshot of it.
+    //
+    // Empty means "no writer", which degrades the store to in-memory rather than failing.
+    using WriterResolver = std::function<std::shared_ptr<IStateWriter>()>;
+
+    explicit PlayerStore(WriterResolver resolve_writer);
     ~PlayerStore();
 
     PlayerStore(const PlayerStore&)            = delete;
@@ -65,6 +94,21 @@ public:
 
     // The ULIDs the store knows about, in the order they were first saved.
     std::vector<std::string> ListPlayers() const;
+
+    // The player whose session is the client's "current" one: the most recently saved or
+    // updated player, or empty when the store knows none.
+    //
+    // **`Optional`, not an empty string.** An empty ULID is a legal key - `SetSession` stores
+    // a session that has no ULID under one - so a bare string cannot tell "no active player"
+    // from "the active player is the one with no ULID". The two mean different things:
+    // `HasSession()` is false for the first and asks the record for the second.
+    //
+    // **Tracked separately from `ListPlayers()`'s order**, which is first-save order and so
+    // does not change when an existing player is updated. Saving ULID1, then ULID2, then
+    // updating ULID1 leaves the order as `[ULID1, ULID2]` - so the order cannot answer
+    // "which player did the caller just authenticate as", and `HasSession()` would report
+    // ULID2's session after ULID1 was replaced.
+    Optional<std::string> ActivePlayer() const;
 
     // A player's record, or nullptr when the ULID is unknown.
     const PlayerRecord* Find(const std::string& player_ulid) const;

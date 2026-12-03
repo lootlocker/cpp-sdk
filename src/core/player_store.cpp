@@ -12,6 +12,8 @@
 namespace lootlocker {
 namespace core {
 
+const char* const kGuestIdentifierKey = "guest_identifier";
+
 namespace {
 
 // The metadata record: the saved ULIDs, in order, plus a format version.
@@ -125,16 +127,27 @@ bool FromJson(const JsonValue& j, PlayerRecord& out)
 } // namespace
 
 struct PlayerStore::Impl {
-    std::weak_ptr<IStateWriter> writer;
+    WriterResolver resolve_writer;
 
     // Insertion-ordered, because `ListPlayers` promises the order they were first saved and
     // a `std::map` would reorder them.
     std::vector<std::string>            order;
     std::map<std::string, PlayerRecord> records;
 
+    // The most recently saved or updated player. Separate from `order`, which is first-save
+    // order and so does not move when an existing player is updated.
+    //
+    // `Optional` because an empty ULID is a legal key: "no active player" and "the active
+    // player is the one with no ULID" are different states, and a bare string cannot tell
+    // them apart.
+    Optional<std::string> active;
+
     bool restored = false;
 
-    std::shared_ptr<IStateWriter> Writer() const { return writer.lock(); }
+    std::shared_ptr<IStateWriter> Writer() const
+    {
+        return resolve_writer ? resolve_writer() : std::shared_ptr<IStateWriter>();
+    }
 
     void WriteMetadata()
     {
@@ -146,6 +159,12 @@ struct PlayerStore::Impl {
         JsonBuilder b;
         b.Set("version", kFormatVersion);
         b.SetStringArray("players", order);
+        // The active player is persisted alongside the list, because it is not derivable from
+        // it: the list is first-save order, so the most recently updated player is not
+        // necessarily the last entry.
+        if (active.has_value()) {
+            b.Set("active", *active);
+        }
         w->SetString(kMetadataKey, b.ToJson());
     }
 
@@ -177,18 +196,27 @@ struct PlayerStore::Impl {
         }
 
         const JsonValue players = root["players"];
-        if (players.GetKind() != JsonValue::Kind::Array) {
-            return;
+        if (players.GetKind() == JsonValue::Kind::Array) {
+            for (std::size_t i = 0; i < players.Size(); ++i) {
+                const JsonValue item = players.At(i);
+                if (item.GetKind() != JsonValue::Kind::String) {
+                    continue;
+                }
+                const std::string ulid = item.AsString();
+                if (std::find(order.begin(), order.end(), ulid) == order.end()) {
+                    order.push_back(ulid);
+                }
+            }
         }
 
-        for (std::size_t i = 0; i < players.Size(); ++i) {
-            const JsonValue item = players.At(i);
-            if (item.GetKind() != JsonValue::Kind::String) {
-                continue;
-            }
-            const std::string ulid = item.AsString();
-            if (std::find(order.begin(), order.end(), ulid) == order.end()) {
-                order.push_back(ulid);
+        // The active player, when the record names one the list also names. A record that
+        // names an unknown player is ignored rather than trusted: the list is what says which
+        // records exist, so an active entry outside it would point at nothing.
+        const JsonValue active_value = root["active"];
+        if (active_value.GetKind() == JsonValue::Kind::String) {
+            const std::string named = active_value.AsString();
+            if (std::find(order.begin(), order.end(), named) != order.end()) {
+                active = named;
             }
         }
     }
@@ -234,9 +262,9 @@ struct PlayerStore::Impl {
     }
 };
 
-PlayerStore::PlayerStore(std::weak_ptr<IStateWriter> writer) : m_impl(new Impl())
+PlayerStore::PlayerStore(WriterResolver resolve_writer) : m_impl(new Impl())
 {
-    m_impl->writer = std::move(writer);
+    m_impl->resolve_writer = std::move(resolve_writer);
 }
 
 PlayerStore::~PlayerStore() = default;
@@ -254,16 +282,22 @@ void PlayerStore::Restore()
         m_impl->LoadRecord(ulid);
     }
 
-    // The legacy flat key is deleted rather than honoured. There are no users yet, so there
-    // is no migration to write - but a stale file must not resurrect a dead account.
-    if (std::shared_ptr<IStateWriter> w = m_impl->Writer()) {
-        w->Erase("guest_identifier");
-    }
+    // **The flat `guest_identifier` key is NOT deleted.** It is the staging value the next
+    // guest start reads, written before the request is sent because the ULID is not known
+    // until the response arrives. Erasing it here broke guest continuity outright: the next
+    // launch generated a new identifier and created a new account even though the session
+    // record had been restored. `Client::SetSession` copies it into the player's record, so
+    // the two agree for the active guest and neither is redundant.
 }
 
 std::vector<std::string> PlayerStore::ListPlayers() const
 {
     return m_impl->order;
+}
+
+Optional<std::string> PlayerStore::ActivePlayer() const
+{
+    return m_impl->active;
 }
 
 const PlayerRecord* PlayerStore::Find(const std::string& player_ulid) const
@@ -284,10 +318,16 @@ void PlayerStore::Save(const PlayerRecord& record)
 
     if (is_new) {
         m_impl->order.push_back(record.player_ulid);
-        // The metadata record goes first, so a crash between the two leaves a discoverable
-        // player with no data rather than data with no discoverable player.
-        m_impl->WriteMetadata();
     }
+
+    // The most recently saved player is the active one, whether it was new or an update.
+    // Tracked separately from `order`, which is first-save order and so does not move when an
+    // existing player is updated.
+    m_impl->active = record.player_ulid;
+    // The metadata record goes first, so a crash between the two leaves a discoverable player
+    // with no data rather than data with no discoverable player. It is written once, after
+    // both the order and the active player are updated, so the two cannot disagree on disk.
+    m_impl->WriteMetadata();
 
     m_impl->records[record.player_ulid] = record;
     m_impl->WriteRecord(record);

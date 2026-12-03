@@ -5,6 +5,7 @@
 #include <lootlocker/timezone.h>
 
 #include "core/definition.h"
+#include "core/player_store.h"
 #include "core/query_parameters.h"
 
 #include <cstdio>
@@ -16,20 +17,20 @@ namespace lootlocker {
 
 namespace {
 
-// The key the SDK persists. Named here rather than inline so a typo is a compile error
-// rather than a silently missing key.
+// The key the SDK persists. Named in `player_store.h` rather than inline so a typo is a
+// compile error rather than a silently missing key, and so the store and auth cannot drift
+// apart on the spelling.
 //
 // **`guest_identifier`, not `player_identifier`.** The wire field is `player_identifier` on
 // every platform, but only on guest is it a client-generated value; on the others the server
 // owns it. Naming the persisted key after the concept rather than the wire field keeps the
 // two from being confused.
 //
-// **This is temporary storage.** The identifier belongs on a per-player object keyed by
-// ULID, which is where it will move once multi-session lands (T14a) - a flat key cannot
-// represent two players in one process. It lives here for now because guest auth is the only
-// thing that persists anything, and inventing the player object before there is a second
-// user of it would be guessing at its shape.
-const char* const kGuestIdentifierKey = "guest_identifier";
+// **This is the staging value, not the player's copy.** It is written before the request is
+// sent, because the ULID is not known until the response arrives. `Client::SetSession` then
+// copies it into the player's record, which is where it lives from then on. The store does
+// not delete this key: it is what the next guest start reads.
+const char* const kGuestIdentifierKey = core::kGuestIdentifierKey;
 
 // A guest identifier: a UUID-shaped random string.
 //
