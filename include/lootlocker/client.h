@@ -138,6 +138,17 @@ public:
     // The ULIDs this client knows about, in the order they were first saved.
     std::vector<std::string> ListCachedPlayers() const;
 
+    // The player whose session is the client's "current" one: the most recently saved or
+    // updated player, or empty when the client knows none.
+    //
+    // **Not `ListCachedPlayers().back()`.** That is first-save order, so it does not move
+    // when an existing player is updated: saving ULID1, then ULID2, then updating ULID1
+    // leaves the order as `[ULID1, ULID2]`, and `back()` would still name ULID2 even though
+    // ULID1 is the player that was just authenticated. This is what `HasSession()` and
+    // `GetSession()` mean by "my session" in a single-player game, and what the current-player
+    // `Send` overload attaches a token for.
+    std::string ActivePlayer() const;
+
     // A player's session, or `Optional` empty when the player is unknown or has no session.
     //
     // `Optional` rather than a reference because a restored player has an identity but no

@@ -142,9 +142,12 @@ Client::Client(const Config& config) : m_impl(new Impl())
     // anything must perform no file I/O, which is what keeps "no implicit config" true (D9).
     m_impl->state_writer = config.state_writer;
 
-    // The store is constructed with the writer, but does not read anything until
+    // The store is constructed with a resolver, not the writer itself, so it follows the
+    // client's writer rather than a snapshot of it: `SetStateWriter()` may replace it, and
+    // the default is only constructed on first use. It reads nothing until
     // `RestoreSession()` is called - same reasoning (D9).
-    m_impl->players.reset(new core::PlayerStore(m_impl->state_writer));
+    Impl* impl = m_impl.get();
+    m_impl->players.reset(new core::PlayerStore([impl]() -> std::shared_ptr<IStateWriter> { return impl->ResolveStateWriter(); }));
 
     core::ExecutorSettings settings;
     settings.queue = config.queue;
@@ -169,7 +172,6 @@ Client::Client(const Config& config) : m_impl(new Impl())
     //
     // **Keyed by player** (D29): with several players a client-wide lookup would send the
     // first player's token for the second player's request.
-    Impl* impl = m_impl.get();
     settings.session_token = [impl](const std::string& player_ulid) -> std::string {
         return impl->players->SessionToken(player_ulid);
     };
@@ -233,12 +235,12 @@ bool Client::HasSession() const
 {
     // The "current" session is the one for the most recently saved player, which is what a
     // single-player game means by "my session". A multi-player game asks by ULID.
-    const std::vector<std::string> players = m_impl->players->ListPlayers();
-    if (players.empty()) {
+    const Optional<std::string> active = m_impl->players->ActivePlayer();
+    if (!active.has_value()) {
         return false;
     }
-    return m_impl->players->Find(players.back()) != nullptr &&
-           m_impl->players->Find(players.back())->session.has_value();
+    const core::PlayerRecord* record = m_impl->players->Find(*active);
+    return record != nullptr && record->session.has_value();
 }
 
 const Session& Client::GetSession() const
@@ -250,9 +252,9 @@ const Session& Client::GetSession() const
     // The null check is not defensive padding: `HasSession()` is the documented guard, and a
     // caller that skips it gets a crash rather than a silent empty session. That is the
     // contract, and it is the same one `Result::Value()` has.
-    const std::vector<std::string> players = m_impl->players->ListPlayers();
+    const Optional<std::string> active = m_impl->players->ActivePlayer();
     const core::PlayerRecord* record =
-        players.empty() ? nullptr : m_impl->players->Find(players.back());
+        active.has_value() ? m_impl->players->Find(*active) : nullptr;
     return *record->session;
 }
 
@@ -262,13 +264,6 @@ void Client::SetSession(const Session& session)
     record.player_ulid = session.player_ulid;
     record.session     = session;
 
-    // A session with no ULID cannot be keyed, so it is stored under an empty ULID rather
-    // than dropped. Dropping it would make `SetSession` silently do nothing, which is worse
-    // than a key that a real player will never collide with.
-    if (record.player_ulid.empty()) {
-        record.player_ulid = std::string();
-    }
-
     // Preserve the guest identifier if one is already stored, so setting a session does not
     // wipe the thing guest continuity depends on.
     if (const core::PlayerRecord* existing = m_impl->players->Find(session.player_ulid)) {
@@ -277,14 +272,32 @@ void Client::SetSession(const Session& session)
         record.white_label_token = existing->white_label_token;
     }
 
+    // **The staging identifier is carried into the record.** `auth::StartGuestSession`
+    // writes it under the flat key before the request is sent, because the ULID is not known
+    // until the response arrives - so this is the first moment the two can be joined. Without
+    // this the record has no identifier, and the next launch's guest start would generate a
+    // new one and create a new account even though the session was restored.
+    //
+    // The record's own value wins when it already has one: a restored player's identifier is
+    // the one its account was created with, and the flat key may since have been overwritten
+    // by a different guest start.
+    if (record.guest_identifier.empty()) {
+        if (std::shared_ptr<IStateWriter> writer = m_impl->ResolveStateWriter()) {
+            std::string staged;
+            if (writer->GetString(core::kGuestIdentifierKey, staged) && !staged.empty()) {
+                record.guest_identifier = staged;
+            }
+        }
+    }
+
     m_impl->players->Save(record);
 }
 
 void Client::ClearSession()
 {
-    const std::vector<std::string> players = m_impl->players->ListPlayers();
-    if (!players.empty()) {
-        m_impl->players->ClearSession(players.back());
+    const Optional<std::string> active = m_impl->players->ActivePlayer();
+    if (active.has_value()) {
+        m_impl->players->ClearSession(*active);
     }
 }
 
@@ -296,6 +309,12 @@ void Client::RestoreSession()
 std::vector<std::string> Client::ListCachedPlayers() const
 {
     return m_impl->players->ListPlayers();
+}
+
+std::string Client::ActivePlayer() const
+{
+    const Optional<std::string> active = m_impl->players->ActivePlayer();
+    return active.has_value() ? *active : std::string();
 }
 
 Optional<Session> Client::GetCachedSession(const std::string& player_ulid) const
