@@ -51,7 +51,7 @@ Session MakeSession(const std::string& ulid, const std::string& token)
     s.public_uid        = "PUB" + ulid;
     s.player_name       = "Name " + ulid;
     s.player_id         = 9007199254740993ULL;   // above 2^53
-    s.player_created_at = "2026-01-01T00:00:00Z";
+    s.player_created_at = 1767225600;            // 2026-01-01T00:00:00Z, UTC epoch seconds
     s.seen_before       = true;
     s.check_grant_notifications = true;
     return s;

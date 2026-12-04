@@ -21,7 +21,20 @@ struct Session {
     std::string   public_uid;
     std::string   player_name;
     std::uint64_t player_id = 0;      // uint64 on the wire; see D4
-    std::string   player_created_at;
+
+    // When the player's account was created, as **UTC epoch seconds**.
+    //
+    // **Parsed, not a raw string** (owner, 2026-12-04). The wire field is RFC3339, and a
+    // string that is never parsed is a string a game has to parse itself - which is how two
+    // decoders end up disagreeing about whether a trailing `Z` counts as UTC. `0` means
+    // "absent", which is the legitimate identity-only case: the API omits the field on some
+    // auth paths, and a default of 0 is the correct reading rather than a silent default.
+    //
+    // **UTC, not local time.** The backend is in UTC, so comparing it against a local-time
+    // value would be off by the machine's offset. `TryParseRfc3339` applies the offset, so
+    // this is always UTC regardless of what the server sent.
+    std::int64_t  player_created_at = 0;
+
     bool          seen_before = false;
 
     // Whether the player has new grant information to check. Live: the backend computes it
@@ -57,6 +70,12 @@ static_assert(sizeof(Session::player_id) == 8 && !std::is_floating_point<decltyp
 //     not set one". Defaulting it to empty is the correct reading, not a silent default.
 //   - `player_created_at` and the three booleans are optional for the same reason: they are
 //     display and notification hints, and the API omits them on some auth paths.
+//
+// **`player_created_at` is parsed to UTC epoch seconds, and a present value that is not an
+// RFC3339 timestamp is a decode error.** Absent stays 0, which means "not set" - but a
+// present value that cannot be parsed is a malformed response rather than a zero, because
+// silently turning it into 0 would make a corrupt field look like a player whose account has
+// no creation date.
 Result<Empty> from_json(const JsonValue& j, Session& out);
 
 // Serialises a session. Declared here so the `JsonBuilder::Set` template can find it by ADL
