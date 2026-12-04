@@ -167,7 +167,6 @@ struct PlayerStore::Impl {
         }
         w->SetString(kMetadataKey, b.ToJson());
     }
-
     void ReadMetadata()
     {
         std::shared_ptr<IStateWriter> w = Writer();
