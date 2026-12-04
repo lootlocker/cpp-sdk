@@ -105,6 +105,33 @@ Feature branches come off `dev` and are **rebased** onto it, never merged into i
 is releases only. Every commit must build and represent one logical change; no WIP or
 fixup commits in the history.
 
+## The workflow, in order
+
+**This is the part that gets skipped, so it is written as a sequence rather than a rule.**
+
+1. **Branch off `dev`.** `git checkout -b <topic> dev`. Never commit to `dev` directly —
+   it is the default branch, so a commit there is already published and already on the
+   branch every other task branches from.
+2. **Do the work.** Commit as you go, one logical change per commit.
+3. **Build and test before pushing.** Both configurations: the curl build and
+   `-DLOOTLOCKER_MODULE_ONLY`. A green run is the evidence the task is done.
+4. **Push the branch.** `git push -u origin <topic>`.
+5. **Open the PR.** `gh pr create --base dev --head <topic>`. A push is not a PR; the
+   branch existing on the remote is not a PR either.
+6. **Confirm the PR exists and is mergeable.** `gh pr view <n> --json state,mergeable`.
+   Quote the number in your summary.
+7. **Stop.** A human merges.
+
+**Say "pushed to `<branch>`" unless a PR actually exists.** "Pushed" and "opened a PR" are
+different states, and a summary that says "PR #15" when there is no PR is worse than one
+that says nothing — it tells the reader the review is happening when it is not.
+
+**If you commit to `dev` by mistake:** preserve the work on a topic branch
+(`git branch <topic> <sha>`), reset `dev` back to the commit before yours, verify the reset
+builds and tests green, then `git push --force-with-lease origin dev` and open the PR from
+the topic branch. Do not leave the commits on `dev` and open a PR that is a no-op — the
+history would still not match the process.
+
 ## The spec
 
 - [Spec — decisions, risks, rationale](https://github.com/lootlocker/index/blob/main/specs-library/specs/discipline/sdk/cpp-sdk/README.md)
