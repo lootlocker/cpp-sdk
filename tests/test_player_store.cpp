@@ -366,6 +366,52 @@ void TestActivePlayerFollowsUpdates()
     CHECK(reloaded.ActivePlayer().has_value() && *reloaded.ActivePlayer() == "ULID1");
 }
 
+// A replacement clears the fields the new record does not carry.
+//
+// **This is the test the first version was missing.** `Save` is documented as replacing a
+// record, but when the replacement had no session it wrote none of the old session fields -
+// so a prior `player_<ulid>_session_token` remained in the writer, and after a restart
+// `LoadRecord` saw that stale token and resurrected the old session. The record is written
+// whole, so a field absent from `record` is absent from the file.
+void TestReplacementClearsStaleFields()
+{
+    TempFile file("replace");
+    std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+
+    PlayerStore store(Resolver(writer));
+
+    PlayerRecord with_session;
+    with_session.player_ulid      = "ULID1";
+    with_session.session          = MakeSession("ULID1", "tok-1");
+    with_session.guest_identifier = "guest-1";
+    store.Save(with_session);
+
+    // Replace it with an identity that has no session and no guest identifier.
+    PlayerRecord identity_only;
+    identity_only.player_ulid = "ULID1";
+    store.Save(identity_only);
+
+    const PlayerRecord* found = store.Find("ULID1");
+    CHECK(found != nullptr);
+    if (found != nullptr) {
+        CHECK(!found->session.has_value());
+        CHECK(found->guest_identifier.empty());
+    }
+
+    // And the stale token is gone from the file, not merely from memory.
+    std::shared_ptr<FileStateWriter> reopened = std::make_shared<FileStateWriter>(file.path);
+    PlayerStore reloaded(Resolver(reopened));
+    reloaded.Restore();
+
+    const PlayerRecord* after = reloaded.Find("ULID1");
+    CHECK(after != nullptr);
+    if (after != nullptr) {
+        CHECK(!after->session.has_value());
+        CHECK(after->guest_identifier.empty());
+    }
+    CHECK_EQ(reloaded.SessionToken("ULID1"), "");
+}
+
 void TestErase()
 {
     TempFile file("erase");
@@ -591,6 +637,7 @@ int main()
     TestClearSessionKeepsIdentity();
     TestEmptyUlidSurvivesRestart();
     TestActivePlayerFollowsUpdates();
+    TestReplacementClearsStaleFields();
     TestErase();
     TestLegacyKeyIsKept();
     TestNullWriter();

@@ -29,25 +29,35 @@ namespace core {
 
 // The key holding the guest identifier to send on the *next* guest authentication.
 //
-// **Flat, not per-player, and that is not an oversight.** The identifier is chosen before
+// **A staging slot, consumed on use, not a per-player key.** The identifier is chosen before
 // the request is sent, and the player's ULID is not known until the response arrives - so
-// there is no record to key it by yet. It is the staging value, and it must survive a
-// restart: a crash between sending and receiving would otherwise lose the identifier and
-// orphan the account the server just created.
+// there is no record to key it by yet. It is written here before the request, because a crash
+// between sending and receiving would otherwise lose the identifier and orphan the account the
+// server just created.
 //
-// Once the session arrives, `Client::SetSession` copies it into the player's record, where
-// it lives alongside the identity it belongs to. The two are the same value for the active
-// guest, and neither can be derived from the other: this one exists before the ULID does.
-//
-// **It is live state, not a legacy key to delete.** An earlier version erased it on restore,
-// which broke guest continuity outright: the next launch generated a new identifier and
-// created a new account.
+// When the session arrives, `Client::SetSession` copies it into the player's record and
+// **clears this key**. The next guest start then finds nothing staged and generates a fresh
+// one, which is what makes multiple local guests work: one flat key cannot represent two, and
+// the second start would otherwise overwrite the first and orphan that player's account.
 extern const char* const kGuestIdentifierKey;
+
+// The prefix every key the SDK writes carries.
+//
+// **Defined once here rather than spelled at each use site**, so a typo is a compile error
+// rather than a silently missing key.
+//
+// **A broader prefix is the adopter's job, in their `IStateWriter`.** A game that wants all
+// its LootLocker data under its own namespace implements that in the writer it injects,
+// because the writer is the only thing that knows the storage layout. Putting it in the SDK
+// would mean the SDK guessing at a layout it does not own, and it would make the prefix
+// unchangeable without a rebuild.
+extern const char* const kKeyPrefix;
 
 // What the store knows about one player.
 //
-// The session is `Optional` because a player can be known without being authenticated: a
-// restored identity has a ULID and a name but no token until it authenticates again.
+// **The full identity, not just the token.** The other SDKs store this set because a game
+// needs it before it has a network round trip: "welcome back, <name>", routing to the right
+// profile, and a support ticket that can be tied to a `public_uid` without being online.
 struct PlayerRecord {
     std::string       player_ulid;
     Optional<Session> session;
@@ -61,6 +71,17 @@ struct PlayerRecord {
     // migration.
     std::string white_label_email;
     std::string white_label_token;
+
+    // When this player was last active, as **server time** read from the response's `Date`
+    // header - not a local clock.
+    //
+    // Go's `net/http` sets `Date` on every response automatically, so it is always present
+    // and needs no backend change. This is strictly better than a local clock: a machine
+    // whose clock is wrong, or whose timezone changed between runs, would otherwise order
+    // players by a value that is not comparable across machines. Server time is one clock for
+    // everyone, and **the SDK needs no clock for this** - which matters because `Clock` is an
+    // adopter-injected seam.
+    std::int64_t last_active_at = 0;
 };
 
 // The store. Owns no I/O policy: it reads and writes through the injected `IStateWriter`,
@@ -90,18 +111,27 @@ public:
     //
     // **Explicit, not implicit on construction**, because D9 says the SDK reads no file on
     // its own. The adopter calls this once at startup. Calling it twice is a no-op.
+    //
+    // **It loads the metadata list only, not every player's record.** A hardware owner who
+    // has had ten friends over would otherwise load eleven players, several of whom may be
+    // playing on other hardware at that moment. `RestoreSession(ulid)` loads one.
     void Restore();
 
     // The ULIDs the store knows about, in the order they were first saved.
+    //
+    // **ULIDs only, and that is not a claim about sessions.** A cached player *may* still
+    // have a session attached - that is what makes it restorable - but the list does not
+    // carry it, because a session in a list is a copy that goes stale. The list answers "who
+    // is on disk"; `RestoreSession` answers "is this one still good".
     std::vector<std::string> ListPlayers() const;
 
     // The player whose session is the client's "current" one: the most recently saved or
     // updated player, or empty when the store knows none.
     //
-    // **`Optional`, not an empty string.** An empty ULID is a legal key - `SetSession` stores
-    // a session that has no ULID under one - so a bare string cannot tell "no active player"
-    // from "the active player is the one with no ULID". The two mean different things:
-    // `HasSession()` is false for the first and asks the record for the second.
+    // **A ULID, not a `Player`.** Returning a `Player` would mean restoring, which can fail,
+    // so the accessor would have a failure path of its own. Returning the ULID keeps one
+    // failure path: the caller passes it to `RestoreSession`, which is the only thing that
+    // can fail.
     //
     // **Tracked separately from `ListPlayers()`'s order**, which is first-save order and so
     // does not change when an existing player is updated. Saving ULID1, then ULID2, then
@@ -114,6 +144,11 @@ public:
     const PlayerRecord* Find(const std::string& player_ulid) const;
 
     // Creates or replaces a player's record and persists it.
+    //
+    // **A replacement clears the fields the new record does not carry.** A prior
+    // `player_<ulid>_session_token` would otherwise remain in the writer, and after a restart
+    // `LoadRecord` would see that stale token and resurrect the old session. The record is
+    // written whole, so a field absent from `record` is absent from the file.
     //
     // The metadata record is written first, so a crash between the two leaves a discoverable
     // player with no data rather than data with no discoverable player.

@@ -398,14 +398,32 @@ config.domain_key = "your-domain";
 lootlocker::Client ll(config);
 
 // Explicit, not implicit on construction: the SDK reads no file on its own (D9).
-ll.RestoreSession();
-
+// Restoring is per-player and validates: it pings, so a revoked token is caught here
+// rather than on the first real request.
 for (const std::string& ulid : ll.ListCachedPlayers()) {
-    if (lootlocker::Optional<lootlocker::Session> s = ll.GetCachedSession(ulid)) {
-        std::printf("%s: %s\n", ulid.c_str(), s->player_name.c_str());
+    lootlocker::Result<lootlocker::Player> restored = ll.RestoreSession(ulid);
+    if (restored.Ok()) {
+        std::printf("%s: %s\n", ulid.c_str(), restored.Value().GetSession()->player_name.c_str());
+        continue;
     }
+
+    // NoSession: nothing cached for that ULID - authenticate.
+    // Unauthorized: cached, but the server rejected the token - re-authenticate as the same
+    // player, keeping the identity so it does not become a new account.
+    std::printf("%s: %s\n", ulid.c_str(), restored.Error().message.c_str());
 }
 ```
+
+`RestoreSession` returns `Result<Player>`, not `Optional<Player>`, because the two failures
+want different handling: `NoSession` means "nothing cached, authenticate", and `Unauthorized`
+means "cached, but the token is dead, re-authenticate as the same player". `Optional` would
+collapse them and lose the identity the second case has to keep.
+
+`ListCachedPlayers()` returns ULIDs only. A cached player *may* still have a session attached —
+that is what makes it restorable — but the list does not carry it, because a session in a list
+is a copy that goes stale. `GetLastActivePlayer()` returns a ULID for the same reason: a
+`Player` would mean restoring, which can fail, so the accessor would have a failure path of
+its own. Pass the ULID to `RestoreSession` and there is one failure path.
 
 A restored player has an identity but no session until it authenticates again, which is why
 `GetCachedSession` returns `Optional` rather than a reference.
