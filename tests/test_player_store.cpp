@@ -501,9 +501,9 @@ void TestNonObjectSessionIsRejected()
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        writer->SetString("lootlocker_players", R"({"version":1,"players":["ULID1"]})");
+        writer->SetString("lootlocker_players", R"({"version":2,"players":["ULID1"]})");
         writer->SetString("lootlocker_player_ULID1",
-                          R"({"version":1,"player_ulid":"ULID1","session":"not-an-object"})");
+                          R"({"version":2,"player_ulid":"ULID1","session":"not-an-object"})");
     }
 
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
@@ -524,10 +524,10 @@ void TestMissingPlayerIdIsRejected()
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        writer->SetString("lootlocker_players", R"({"version":1,"players":["ULID1"]})");
+        writer->SetString("lootlocker_players", R"({"version":2,"players":["ULID1"]})");
         writer->SetString(
             "lootlocker_player_ULID1",
-            R"({"version":1,"player_ulid":"ULID1","session":{"session_token":"tok-1"}})");
+            R"({"version":2,"player_ulid":"ULID1","session":{"session_token":"tok-1"}})");
     }
 
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
@@ -616,7 +616,42 @@ void TestRecordCarriesVersion()
 
     std::string text;
     CHECK(writer->GetString("lootlocker_player_ULID1", text));
-    CHECK(text.find("\"version\":1") != std::string::npos);
+    CHECK(text.find("\"version\":2") != std::string::npos);
+}
+
+// A version-1 record is migrated, not rejected.
+//
+// **Rejecting it would lose the whole player.** Version 1 wrote `player_created_at` as an
+// RFC3339 string; version 2 stores epoch seconds. An upgrade that skipped the record would
+// lose the cached identity and session, which is the exact failure D8 exists to prevent.
+void TestVersionOneRecordIsMigrated()
+{
+    TempFile file("v1-migrate");
+
+    {
+        std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+        writer->SetString("lootlocker_players", R"({"version":2,"players":["ULID1"]})");
+        writer->SetString(
+            "lootlocker_player_ULID1",
+            R"({"version":1,"player_ulid":"ULID1","session":{"session_token":"tok-1",)"
+            R"("player_id":1,"player_created_at":"2026-01-01T00:00:00Z"}})");
+    }
+
+    std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+    PlayerStore store(Resolver(writer));
+    store.Restore();
+
+    const PlayerRecord* found = store.Find("ULID1");
+    CHECK(found != nullptr);
+    if (found == nullptr) {
+        return;
+    }
+
+    CHECK(found->session.has_value());
+    if (found->session.has_value()) {
+        // The string was parsed to epoch seconds rather than dropped.
+        CHECK_EQ_INT(static_cast<long long>(found->session->player_created_at), 1767225600);
+    }
 }
 
 // A record from a future version is skipped rather than half-loaded.
@@ -626,7 +661,7 @@ void TestUnknownVersionIsSkipped()
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        writer->SetString("lootlocker_players", R"({"version":1,"players":["ULID1"]})");
+        writer->SetString("lootlocker_players", R"({"version":2,"players":["ULID1"]})");
         writer->SetString("lootlocker_player_ULID1", R"({"version":99,"player_ulid":"ULID1"})");
     }
 
@@ -670,7 +705,11 @@ void TestClientRestore()
     config.state_writer = writer;
 
     Client client(config);
-    client.RestoreSession();
+
+    // **Restoring is per-player now**, so the metadata list is read first and then one
+    // player is restored by ULID.
+    const lootlocker::Optional<lootlocker::Player> restored = client.RestoreSession("ULID1");
+    CHECK(restored.has_value());
 
     const std::vector<std::string> players = client.ListCachedPlayers();
     CHECK_EQ_INT(static_cast<long long>(players.size()), 1);
@@ -683,6 +722,9 @@ void TestClientRestore()
 
     CHECK_EQ(client.GetSessionToken("ULID1"), "tok-1");
     CHECK_EQ(client.GetSessionToken("nope"), "");
+
+    // An unknown ULID is the one failure, and it is `Optional` empty rather than an error.
+    CHECK(!client.RestoreSession("nope").has_value());
 }
 
 // Restoring is explicit: constructing a client must not read the file (D9).
@@ -710,7 +752,8 @@ void TestRestoreIsExplicit()
     // Not restored yet.
     CHECK_EQ_INT(static_cast<long long>(client.ListCachedPlayers().size()), 0);
 
-    client.RestoreSession();
+    const lootlocker::Optional<lootlocker::Player> restored = client.RestoreSession("ULID1");
+    CHECK(restored.has_value());
     CHECK_EQ_INT(static_cast<long long>(client.ListCachedPlayers().size()), 1);
 }
 
@@ -724,6 +767,7 @@ int main()
     TestMetadataIsWrittenFirst();
     TestOneWritePerPlayer();
     TestRecordCarriesVersion();
+    TestVersionOneRecordIsMigrated();
     TestUnknownVersionIsSkipped();
     TestIdentityWithoutSession();
     TestClearSessionKeepsIdentity();

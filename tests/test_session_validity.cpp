@@ -6,6 +6,7 @@
 // the margin is smaller than the window, and a clock that disagrees is not trusted.
 
 #include <lootlocker/result.h>
+#include <lootlocker/timezone.h>
 
 #include "session_validity.h"
 #include "test_harness.h"
@@ -108,6 +109,37 @@ void TestComparisonIsOnUtcValues()
     CHECK(IsSessionTrustworthy(last_active_at, now));
 }
 
+// An offset outside RFC3339's ranges is rejected.
+//
+// **Without this `+99:99` is accepted** and produces a nonsensical epoch - a malformed
+// timestamp that looks valid, which is worse than a rejection because nothing downstream can
+// tell.
+void TestOutOfRangeOffsetIsRejected()
+{
+    std::int64_t out = 0;
+    CHECK(!lootlocker::TryParseRfc3339("2026-01-01T00:00:00+99:99", out));
+    CHECK(!lootlocker::TryParseRfc3339("2026-01-01T00:00:00+24:00", out));
+    CHECK(!lootlocker::TryParseRfc3339("2026-01-01T00:00:00+00:60", out));
+
+    // A legal offset still parses.
+    CHECK(lootlocker::TryParseRfc3339("2026-01-01T00:00:00+02:00", out));
+}
+
+// A day that does not exist in its month is rejected.
+//
+// **`2026-02-31` would otherwise be accepted** and `DaysFromCivil` would silently roll it into
+// March - turning a malformed server timestamp into a different valid epoch value.
+void TestImpossibleDateIsRejected()
+{
+    std::int64_t out = 0;
+    CHECK(!lootlocker::TryParseRfc3339("2026-02-31T00:00:00Z", out));
+    CHECK(!lootlocker::TryParseRfc3339("2026-04-31T00:00:00Z", out));
+    CHECK(!lootlocker::TryParseRfc3339("2025-02-29T00:00:00Z", out));   // not a leap year
+
+    // A real leap day parses.
+    CHECK(lootlocker::TryParseRfc3339("2024-02-29T00:00:00Z", out));
+}
+
 } // namespace
 
 int main()
@@ -121,5 +153,7 @@ int main()
     TestNeverActiveIsNotTrusted();
     TestClockDisagreementIsNotTrusted();
     TestComparisonIsOnUtcValues();
+    TestOutOfRangeOffsetIsRejected();
+    TestImpossibleDateIsRejected();
     return testing::Report();
 }

@@ -18,6 +18,7 @@
 // **Destroying a `Player` removes the view, not the session.** The session lives in the
 // client until `EndSession`.
 
+#include <lootlocker/optional.h>
 #include <lootlocker/request_id.h>
 #include <lootlocker/result.h>
 #include <lootlocker/session.h>

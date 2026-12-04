@@ -371,6 +371,15 @@ bool TryParseRfc3339(const std::string& text, std::int64_t& out)
             return false;
         }
 
+        // **The offset's own components are range-checked.** Without this `+99:99` is
+        // accepted and produces a nonsensical epoch - a malformed timestamp that looks valid,
+        // which is worse than a rejection.
+
+
+        if (offset_hour > 23 || offset_minute > 59) {
+            return false;
+        }
+
         offset_seconds = static_cast<std::int64_t>(offset_hour) * 3600 +
                          static_cast<std::int64_t>(offset_minute) * 60;
         if (negative) {
@@ -388,10 +397,21 @@ bool TryParseRfc3339(const std::string& text, std::int64_t& out)
 
     // Range checks. A month of 13 or a day of 32 would otherwise roll over silently into the
     // next month, which is the kind of wrong answer that looks plausible.
-    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 ||
-        second > 60) {
+    if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 60) {
         return false;
     }
+
+    // **The day is checked against the month, not just against 31.** `2026-02-31` would
+    // otherwise be accepted and `DaysFromCivil` would silently roll it into March - turning a
+    // malformed server timestamp into a different valid epoch value, which is worse than a
+    // rejection because nothing downstream can tell.
+    static const int kDaysInMonth[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    const int  max_day = (month == 2 && is_leap) ? 29 : kDaysInMonth[month - 1];
+    if (day > max_day) {
+        return false;
+    }
+
 
     const std::int64_t days = DaysFromCivil(year, month, day);
     out = days * 86400 + static_cast<std::int64_t>(hour) * 3600 +

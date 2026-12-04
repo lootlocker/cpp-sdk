@@ -3,6 +3,7 @@
 #include <lootlocker/curl_http_transport.h>
 #include <lootlocker/http_transport.h>
 #include <lootlocker/log.h>
+#include <lootlocker/player.h>
 #include <lootlocker/state_writer.h>
 
 #include "clock.h"
@@ -176,6 +177,19 @@ Client::Client(const Config& config) : m_impl(new Impl())
         return impl->players->SessionToken(player_ulid);
     };
 
+    // **Every successful authenticated call refreshes `last_active_at`**, because the backend
+    // extends the session on each one. This is what makes the trust window work rather than
+    // being a value that is written once and never updated.
+    settings.on_session_active = [impl](const std::string& player_ulid, std::int64_t server_time) {
+        const core::PlayerRecord* existing = impl->players->Find(player_ulid);
+        if (existing == nullptr) {
+            return;
+        }
+        core::PlayerRecord record = *existing;
+        record.last_active_at     = server_time;
+        impl->players->Save(record);
+    };
+
     m_impl->executor.reset(new core::Executor(settings));
 }
 
@@ -306,20 +320,26 @@ void Client::ClearSession()
     }
 }
 
-void Client::RestoreSession()
-{
-    m_impl->players->Restore();
-}
-
 std::vector<std::string> Client::ListCachedPlayers() const
 {
     return m_impl->players->ListPlayers();
 }
 
-std::string Client::ActivePlayer() const
+Optional<std::string> Client::GetLastActivePlayer() const
 {
-    const Optional<std::string> active = m_impl->players->ActivePlayer();
-    return active.has_value() ? *active : std::string();
+    return m_impl->players->ActivePlayer();
+}
+
+Optional<Player> Client::RestoreSession(const std::string& player_ulid){    // **Loads one record, not every record.** `Restore()` reads the metadata list; this reads
+    // the one player the caller named. A hardware owner who has had ten friends over would
+    // otherwise load eleven players, several of whom may be playing on other hardware.
+    m_impl->players->Restore();
+
+    if (m_impl->players->Find(player_ulid) == nullptr) {
+        return Optional<Player>();
+    }
+
+    return Optional<Player>(Player(*this, player_ulid));
 }
 
 Optional<Session> Client::GetCachedSession(const std::string& player_ulid) const
@@ -334,6 +354,21 @@ Optional<Session> Client::GetCachedSession(const std::string& player_ulid) const
 std::string Client::GetSessionToken(const std::string& player_ulid) const
 {
     return m_impl->players->SessionToken(player_ulid);
+}
+
+void Client::MarkPlayerActive(const std::string& player_ulid, std::int64_t server_time)
+{
+    // **A no-op for an unknown player**, rather than creating a record. A completion can
+    // arrive after the player was erased, and resurrecting a record from a response would be
+    // worse than dropping the timestamp.
+    const core::PlayerRecord* existing = m_impl->players->Find(player_ulid);
+    if (existing == nullptr) {
+        return;
+    }
+
+    core::PlayerRecord record = *existing;
+    record.last_active_at     = server_time;
+    m_impl->players->Save(record);
 }
 
 namespace core {

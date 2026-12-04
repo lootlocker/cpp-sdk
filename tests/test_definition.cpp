@@ -504,11 +504,13 @@ using lootlocker::core::GuestSessionDef;
 
 // The 3-arg overload attaches the current player's token, not an empty ULID.
 //
-// **This is the test the first version was missing.** The overload delegated with an empty
-// ULID, so every `requires_session` request written against the established call shape went
-// out unauthenticated - a silent 401 that looks like an auth bug. The sabotage that reverted
-// the fix passed the whole suite, because nothing exercised this overload with a session.
-void TestCurrentPlayerOverloadAttachesToken()
+// The player-scoped overload attaches that player's token.
+//
+// **There is no current-player overload any more** (D29): a request is either made in the
+// explicit context of a player, or it is game-scoped and says so. The 3-arg overload that
+// defaulted to the client's active player was the "default player" concept the design
+// rejects, so it is gone and this test now exercises the 4-arg form a facade uses.
+void TestPlayerScopedOverloadAttachesToken()
 {
     Fixture f;
 
@@ -520,7 +522,7 @@ void TestCurrentPlayerOverloadAttachesToken()
     ListBroadcastsRequest request;
     request.limit = 1;
 
-    lootlocker::core::Send<ListBroadcastsDef>(*f.client, request,
+    lootlocker::core::Send<ListBroadcastsDef>(*f.client, request, "ULID1",
                                               [](Result<ListBroadcastsResponse>) {});
     f.client->Update();
 
@@ -854,7 +856,7 @@ int main()
     TestTypedWrapperReturnsExecutorId();
     TestDefinitionBuildsTheRequest();
     TestDefaultHeaders();
-    TestCurrentPlayerOverloadAttachesToken();
+    TestPlayerScopedOverloadAttachesToken();
     TestGameScopedDefinitionSendsNoToken();
     TestSuccessfulDecode();
     TestMalformedBody();

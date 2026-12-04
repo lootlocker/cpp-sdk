@@ -22,14 +22,14 @@ namespace {
 // `gamePing` in `api/gameroutes/game.go` returns `{"date": "<RFC3339>"}`. The body is what
 // the SDK reads, because a header can be stripped by a proxy and the body cannot.
 //
-// **An authentication request is not an authenticated request**, so this opts out of the
-// session token. The token is what is being checked; sending it would make the check
-// circular - a dead token would fail the ping for the wrong reason.
+// **It sends the session token, and that is the whole point.** An earlier version opted out
+// with `kRequiresSession = false`, which made the ping anonymous - and an anonymous 200
+// cannot tell you whether a token is alive. The check would have reported "alive" for a
+// revoked token without ever testing it. The token is what is being checked, so it has to be
+// on the request.
 struct PingDef {
     static constexpr const char* kMethod = "GET";
     static constexpr const char* kPath   = "/game/v2/ping";
-
-    static constexpr bool kRequiresSession = false;
 
     // A ping response carries a required field, so an empty body is a malformed response
     // rather than a success. Without this a 200 with no body would become an all-default
@@ -99,17 +99,32 @@ RequestId CheckSession(Client& client, const std::string& player_ulid,
     // **Nothing cached is `NoSession`, not a ping.** A ping with no token would be an
     // unauthenticated request to an endpoint that does not need one, which would succeed and
     // report "alive" for a player who has no session at all.
+    //
+    // **The failure is queued, not delivered inline.** D5 says every callback fires on the
+    // thread that calls `Client::Update()`, and a caller that got this one synchronously
+    // would have a re-entrancy bug that only appears for players with no cached session -
+    // the hardest kind to find. `Submit` with a rejected request is how the executor already
+    // delivers a failure without sending anything.
     const Optional<Session> cached = client.GetCachedSession(player_ulid);
     if (!cached.has_value()) {
         Error error;
         error.code    = ErrorCode::NoSession;
         error.message = "no session cached for that player";
-        on_done(Result<Empty>::Fail(std::move(error)));
-        return RequestId();
+
+        PendingRequest pending;
+        pending.method           = PingDef::kMethod;
+        pending.url              = std::string();
+        pending.requires_session = false;
+        pending.player_ulid      = player_ulid;
+
+        return GetExecutor(client).Submit(
+            std::move(pending), [on_done, error](const Completion&) {
+                on_done(Result<Empty>::Fail(error));
+            });
     }
 
     return Send<PingDef>(client, PingDef::Request(), player_ulid,
-                         [on_done](Result<PingDef::Response> result) {
+                         [&client, player_ulid, on_done](Result<PingDef::Response> result) {
                              if (!result.Ok()) {
                                  // **`Unauthorized` means the token is dead.** The caller
                                  // re-authenticates as the same player, keeping the identity
@@ -119,6 +134,13 @@ RequestId CheckSession(Client& client, const std::string& player_ulid,
                                  on_done(Result<Empty>::Fail(result.Error(), result.RawBody()));
                                  return;
                              }
+
+                             // **A successful ping is a successful authenticated call**, so it
+                             // extends the session on the server and refreshes the local
+                             // timestamp. Without this the trust window could never take its
+                             // fast path: `last_active_at` would stay 0 for ever and every
+                             // check would ping.
+                             client.MarkPlayerActive(player_ulid, result.Value().server_time);
 
                              on_done(Result<Empty>::Ok(Empty(), result.RawBody()));
                          });
