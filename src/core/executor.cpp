@@ -44,6 +44,7 @@ Executor::Executor(const ExecutorSettings& settings)
     : m_config(settings.queue), m_config_error(settings.config_error),
       m_transport(settings.transport), m_clock(*settings.clock), m_logger(settings.logger),
       m_session_token(settings.session_token),
+      m_on_session_active(settings.on_session_active),
       m_rate_limiter(settings.rate_limit, *settings.clock)
 {
 }
@@ -444,6 +445,24 @@ bool Executor::Update()
         completion.attempts = entry.attempts;
 
         LogAttempt(entry, completion, now - entry.started_at_ms);
+
+        // **A successful authenticated call extends the session**, so the moment of that call
+        // is when the backend's 12-hour TTL started counting. Recording it here is what makes
+        // the trust window work: without it `last_active_at` would stay 0 and every check
+        // would ping.
+        //
+        // Only on success, and only for a request that carried a token - a 401 did not extend
+        // anything, and a game-scoped request has no session to extend.
+        if (m_on_session_active && entry.request.requires_session &&
+            !entry.request.player_ulid.empty() && completion.status_code >= 200 &&
+            completion.status_code < 300) {
+            std::string date;
+            std::int64_t server_time = 0;
+            if (completion.headers.Get("Date", date) && TryParseRfc3339(date, server_time)) {
+                m_on_session_active(entry.request.player_ulid, server_time);
+            }
+        }
+
         FinishOrRetry(done.id, std::move(completion), now, handlers, completions);
     }
 

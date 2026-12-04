@@ -14,6 +14,7 @@ const char* ToString(ErrorCode code)
     case ErrorCode::Cancelled:         return "Cancelled";
     case ErrorCode::InvalidConfig:     return "InvalidConfig";
     case ErrorCode::Unsupported:       return "Unsupported";
+    case ErrorCode::NoSession:         return "NoSession";
     }
     return "Unknown";
 }

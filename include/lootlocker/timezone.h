@@ -20,6 +20,7 @@
 
 #include <lootlocker/result.h>
 
+#include <cstdint>
 #include <string>
 
 namespace lootlocker {
@@ -69,6 +70,23 @@ bool TryNormalizeToIana(const std::string& timezone, std::string& out);
 // Note the reversed sign, which is an IANA convention and not a bug: `Etc/GMT+5` is UTC-5.
 // Offsets outside [-12, 14] are clamped.
 std::string UtcOffsetToIana(int utc_offset_hours);
+
+// Parse an RFC3339 timestamp to seconds since the Unix epoch, in UTC.
+//
+// **The SDK's only date parser, and it lives here** because this header already owns the
+// SDK's only date-adjacent concern. `player_created_at` and `last_active_at` are both
+// RFC3339 on the wire, and a per-type copy is how two decoders end up disagreeing about
+// whether a trailing `Z` counts as UTC.
+//
+// Accepts `YYYY-MM-DDTHH:MM:SS` followed by `Z`, or a `+HH:MM`/`-HH:MM` offset, with an
+// optional fractional second. The offset is applied, so the result is always UTC epoch
+// seconds regardless of what the server sent.
+//
+// **Returns false rather than a default.** A timestamp that cannot be parsed is a malformed
+// response, not "the epoch": a `last_active_at` of 0 means "never active", and silently
+// turning an unparseable value into 0 would make a corrupt record look like a player who has
+// not authenticated yet.
+bool TryParseRfc3339(const std::string& text, std::int64_t& out);
 
 // Supplies the player's timezone.
 //

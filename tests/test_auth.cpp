@@ -337,6 +337,11 @@ void TestSuccessfulSession()
     CHECK(received.seen_before);
     CHECK(!received.check_grant_notifications);
 
+    // **Parsed to UTC epoch seconds, not stored as a string.** 2026-01-01T00:00:00Z is
+    // 1767225600. A value that is written but never read back is worse than one that is not
+    // written at all, because it looks like it works.
+    CHECK(received.player_created_at == 1767225600);
+
     CHECK(f.client->HasSession());
     CHECK_EQ(f.client->GetSession().session_token, "tok-abc");
 }

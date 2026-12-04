@@ -8,6 +8,8 @@
 // nothing; requests move only when someone calls `Update()`.
 
 #include <lootlocker/config.h>
+#include <lootlocker/optional.h>
+#include <lootlocker/player.h>
 #include <lootlocker/result.h>
 #include <lootlocker/session.h>
 
@@ -20,11 +22,6 @@ namespace lootlocker {
 
 class Client;
 class IStateWriter;
-
-// `Optional<T>` is `std::optional` behind our own name, so the type can change later without
-// a breaking change (D1).
-template <typename T>
-using Optional = std::optional<T>;
 
 namespace core {
 class Executor;
@@ -133,21 +130,50 @@ public:
     //
     // **Explicit, not implicit on construction**, because D9 says the SDK reads no file on
     // its own. Call it once at startup. Calling it twice is a no-op.
-    void RestoreSession();
+    //
+    // **It loads the metadata list only, not every player's record.** A hardware owner who
+    // has had ten friends over would otherwise load eleven players, several of whom may be
+    // playing on other hardware at that moment. `RestoreSession(ulid)` loads one.
+    void Restore();
 
     // The ULIDs this client knows about, in the order they were first saved.
+    //
+    // **ULIDs only, and that is not a claim about sessions.** A cached player *may* still
+    // have a session attached - that is what makes it restorable - but the list does not
+    // carry it, because a session in a list is a copy that goes stale. The list answers "who
+    // is on disk"; `RestoreSession` answers "is this one still good".
     std::vector<std::string> ListCachedPlayers() const;
 
     // The player whose session is the client's "current" one: the most recently saved or
     // updated player, or empty when the client knows none.
     //
-    // **Not `ListCachedPlayers().back()`.** That is first-save order, so it does not move
-    // when an existing player is updated: saving ULID1, then ULID2, then updating ULID1
-    // leaves the order as `[ULID1, ULID2]`, and `back()` would still name ULID2 even though
-    // ULID1 is the player that was just authenticated. This is what `HasSession()` and
-    // `GetSession()` mean by "my session" in a single-player game, and what the current-player
-    // `Send` overload attaches a token for.
-    std::string ActivePlayer() const;
+    // **A ULID, not a `Player`.** Returning a `Player` would mean restoring, which can fail,
+    // so the accessor would have a failure path of its own. Returning the ULID keeps one
+    // failure path: the caller passes it to `RestoreSession`, which is the only thing that
+    // can fail.
+    //
+    // **Tracked separately from `ListCachedPlayers()`'s order**, which is first-save order
+    // and so does not move when an existing player is updated. Saving ULID1, then ULID2, then
+    // updating ULID1 leaves the order as `[ULID1, ULID2]`, and `back()` would still name
+    // ULID2 even though ULID1 is the player that was just authenticated.
+    Optional<std::string> GetLastActivePlayer() const;
+
+    // Restores one player's cached session and identity, and returns a handle for it.
+    //
+    // **Takes a non-optional ULID.** Restoring every cached player would mean a hardware
+    // owner who has had ten friends over restores eleven players, several of whom may be
+    // playing on other hardware at that moment. Restoring is a deliberate act on one player,
+    // so the caller names it - after `ListCachedPlayers()` or `GetLastActivePlayer()`.
+    //
+    // **Returns `Optional<Player>`, not `Result<Player>`.** There is only one failure -
+    // nothing cached for that ULID - so `Optional` collapses nothing. The caller
+    // authenticates.
+    //
+    // **It does not ping.** A restored token is not authoritative, but checking it here would
+    // cost a round trip on every restore, including the common case where the token is fine.
+    // `Player::CheckSession()` is the check, and `last_active_at` is what makes it usually
+    // unnecessary.
+    Optional<Player> RestoreSession(const std::string& player_ulid);
 
     // A player's session, or `Optional` empty when the player is unknown or has no session.
     //
@@ -158,6 +184,17 @@ public:
     // The session token for a player, or empty when it has none. This is what the executor
     // reads at send time.
     std::string GetSessionToken(const std::string& player_ulid) const;
+
+    // Records that a player was active at `server_time` (UTC epoch seconds), and persists it.
+    //
+    // **Called on every successful authenticated call**, which is what makes the trust window
+    // work: the backend extends the session on each one, so `last_active_at` is the moment the
+    // 12-hour TTL started counting from. Without this the field would stay 0 for ever and
+    // `IsSessionTrustworthy` could never take its fast path.
+    //
+    // `server_time` is the server's own clock, not the local one, so a machine whose clock is
+    // wrong cannot make a token look fresher than it is.
+    void MarkPlayerActive(const std::string& player_ulid, std::int64_t server_time);
 
 private:
     // The correct form: the function is declared in `core` above, so the friend

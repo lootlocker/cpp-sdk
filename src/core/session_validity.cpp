@@ -1,0 +1,150 @@
+#include "session_validity.h"
+
+#include <lootlocker/client.h>
+#include <lootlocker/session.h>
+#include <lootlocker/timezone.h>
+
+#include "definition.h"
+#include "optional.h"
+#include "player_store.h"
+
+#include <string>
+#include <utility>
+
+namespace lootlocker {
+namespace core {
+
+namespace {
+
+// GET /game/v2/ping
+//
+// **The response carries the server's time in the body**, not only in the `Date` header:
+// `gamePing` in `api/gameroutes/game.go` returns `{"date": "<RFC3339>"}`. The body is what
+// the SDK reads, because a header can be stripped by a proxy and the body cannot.
+//
+// **It sends the session token, and that is the whole point.** An earlier version opted out
+// with `kRequiresSession = false`, which made the ping anonymous - and an anonymous 200
+// cannot tell you whether a token is alive. The check would have reported "alive" for a
+// revoked token without ever testing it. The token is what is being checked, so it has to be
+// on the request.
+struct PingDef {
+    static constexpr const char* kMethod = "GET";
+    static constexpr const char* kPath   = "/game/v2/ping";
+
+    // A ping response carries a required field, so an empty body is a malformed response
+    // rather than a success. Without this a 200 with no body would become an all-default
+    // value and the check would report "alive" with no evidence.
+    static constexpr bool kAllowEmptyResponse = false;
+
+    struct Request {};
+    struct Response {
+        // The server's time, RFC3339. Parsed to seconds since the epoch.
+        std::int64_t server_time = 0;
+    };
+
+    static void ConstructQueryParameters(const Request&, QueryParameters&) {}
+    static void ConstructHeaders(const Request&, HeaderMap&) {}
+};
+
+// **A free function, not a static member.** `DecodeJson` finds `from_json` by ADL, so a
+// decoder has to sit next to its type in the same namespace - a static member is not found
+// and the template fails to instantiate with a conversion error that names neither.
+//
+// **`date` is required, not optional.** A ping response without it is a malformed response
+// rather than a success with no evidence: the whole point of the call is to learn the
+// server's time, and a default of 0 would make the check report "alive" on a body that said
+// nothing.
+Result<Empty> from_json(const JsonValue& j, PingDef::Response& out)
+{
+    Error error;
+    std::string date;
+    if (!ReadRequiredString(j, "date", date, error)) {
+        return Result<Empty>::Fail(std::move(error));
+    }
+
+    std::int64_t server_time = 0;
+    if (!TryParseRfc3339(date, server_time)) {
+        Error parse_error;
+        parse_error.code    = ErrorCode::MalformedResponse;
+        parse_error.message = "the ping response's date is not an RFC3339 timestamp";
+        return Result<Empty>::Fail(std::move(parse_error));
+    }
+
+    out.server_time = server_time;
+    return Result<Empty>::Ok(Empty());
+}
+
+} // namespace
+
+bool IsSessionTrustworthy(std::int64_t last_active_at, std::int64_t now)
+{
+    // Never active: no evidence behind the token, so it is not trustworthy.
+    if (last_active_at <= 0) {
+        return false;
+    }
+
+    // A `now` before `last_active_at` means the clocks disagree - the server's time went
+    // backwards, or the record was written by a machine whose clock was ahead. Treating the
+    // token as trustworthy would be trusting a value that cannot be right, so it is not.
+    if (now < last_active_at) {
+        return false;
+    }
+
+    const std::int64_t age = now - last_active_at;
+    return age < kSessionTrustWindowSeconds - kSessionDoubtMarginSeconds;
+}
+RequestId CheckSession(Client& client, const std::string& player_ulid,
+                       std::function<void(Result<Empty>)> on_done)
+{
+    // **Nothing cached is `NoSession`, not a ping.** A ping with no token would be an
+    // unauthenticated request to an endpoint that does not need one, which would succeed and
+    // report "alive" for a player who has no session at all.
+    //
+    // **The failure is queued, not delivered inline.** D5 says every callback fires on the
+    // thread that calls `Client::Update()`, and a caller that got this one synchronously
+    // would have a re-entrancy bug that only appears for players with no cached session -
+    // the hardest kind to find. `Submit` with a rejected request is how the executor already
+    // delivers a failure without sending anything.
+    const Optional<Session> cached = client.GetCachedSession(player_ulid);
+    if (!cached.has_value()) {
+        Error error;
+        error.code    = ErrorCode::NoSession;
+        error.message = "no session cached for that player";
+
+        PendingRequest pending;
+        pending.method           = PingDef::kMethod;
+        pending.url              = std::string();
+        pending.requires_session = false;
+        pending.player_ulid      = player_ulid;
+
+        return GetExecutor(client).Submit(
+            std::move(pending), [on_done, error](const Completion&) {
+                on_done(Result<Empty>::Fail(error));
+            });
+    }
+
+    return Send<PingDef>(client, PingDef::Request(), player_ulid,
+                         [&client, player_ulid, on_done](Result<PingDef::Response> result) {
+                             if (!result.Ok()) {
+                                 // **`Unauthorized` means the token is dead.** The caller
+                                 // re-authenticates as the same player, keeping the identity
+                                 // so it does not become a new account. Every other failure
+                                 // is passed through unchanged: a transport failure is not
+                                 // evidence that the token is dead.
+                                 on_done(Result<Empty>::Fail(result.Error(), result.RawBody()));
+                                 return;
+                             }
+
+                             // **A successful ping is a successful authenticated call**, so it
+                             // extends the session on the server and refreshes the local
+                             // timestamp. Without this the trust window could never take its
+                             // fast path: `last_active_at` would stay 0 for ever and every
+                             // check would ping.
+                             client.MarkPlayerActive(player_ulid, result.Value().server_time);
+
+                             on_done(Result<Empty>::Ok(Empty(), result.RawBody()));
+                         });
+}
+
+} // namespace core
+} // namespace lootlocker

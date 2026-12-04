@@ -16,6 +16,7 @@
 #include <lootlocker/log.h>
 #include <lootlocker/request_id.h>
 #include <lootlocker/result.h>
+#include <lootlocker/timezone.h>
 
 #include "clock.h"
 #include "rate_limiter.h"
@@ -102,6 +103,17 @@ struct ExecutorSettings {
     //
     // Empty means "no session support", which is what a test that does not care gets.
     std::function<std::string(const std::string&)> session_token;
+
+    // Called when an authenticated request succeeds, with the player it was for and the
+    // server's time from the response's `Date` header.
+    //
+    // **This is what keeps `last_active_at` current**, and therefore what makes the trust
+    // window work: the backend extends the session on every successful call, so the moment of
+    // that call is when the 12-hour TTL started counting. Without it the field would stay 0
+    // and every check would ping.
+    //
+    // Empty means "no session support", same as `session_token`.
+    std::function<void(const std::string&, std::int64_t)> on_session_active;
 
     std::weak_ptr<Logger> logger;
 
@@ -215,6 +227,7 @@ private:
     Clock&                         m_clock;
     std::weak_ptr<Logger>          m_logger;
     std::function<std::string(const std::string&)> m_session_token;
+    std::function<void(const std::string&, std::int64_t)> m_on_session_active;
 
     std::int64_t m_last_tick_ms = 0;
     bool         m_has_ticked = false;

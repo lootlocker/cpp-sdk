@@ -1,0 +1,97 @@
+#pragma once
+
+// The player-centric surface (D29, T14a). A `Player` is a thin view: a client pointer and a
+// ULID. It owns nothing, so it is copyable and movable, and `Result<Player>` can come back
+// from an auth callback.
+//
+// **This header forward-declares the facades and includes no module header.** Including it is
+// cheap and pulls in nothing; an adopter includes `broadcasts.h` only if they call
+// `GetBroadcastsFacade()`. Each module owns its own facade definition
+// (`src/<module>/<module>_facade.cpp`), so an auth-only adopter does not link every feature
+// library. A module that is not linked is a **link error**, not a runtime null.
+//
+// **The client must outlive every `Player` it produced.** `Client` is movable, so a handle
+// taken before a move dangles. Stated rather than engineered around: the alternative is a
+// `shared_ptr` to the client's state, which would make `Client` shared-owned and break D20's
+// "one owner, no copies".
+//
+// **Destroying a `Player` removes the view, not the session.** The session lives in the
+// client until `EndSession`.
+
+#include <lootlocker/optional.h>
+#include <lootlocker/request_id.h>
+#include <lootlocker/result.h>
+#include <lootlocker/session.h>
+
+#include <functional>
+#include <string>
+
+namespace lootlocker {
+
+class Client;
+class BroadcastsFacade;
+
+class Player {
+public:
+    Player(const Player&)            = default;
+    Player& operator=(const Player&) = default;
+    Player(Player&&) noexcept        = default;
+    Player& operator=(Player&&) noexcept = default;
+
+    Client&            GetClient() const;
+    const std::string& GetPlayerUlid() const;
+
+    // `Optional`, because a handle can outlive its session and a restored-but-not-
+    // authenticated player has none. A bare reference would make both states
+    // unrepresentable and force a default-constructed `Session`, which is a lie.
+    //
+    // **The session token is not guaranteed to be alive.** The backend's session TTL is 12
+    // hours, extended on every successful call, so a token that was last active recently is
+    // almost certainly alive - but it may have been revoked, or the session may have ended on
+    // another machine. A call can fail with `ErrorCode::Unauthorized` at any time, and
+    // `CheckSession()` is how a game finds out before it matters rather than after.
+    Optional<Session> GetSession() const;
+
+    // Pings the server to check whether this player's session token is still alive.
+    //
+    // **`Unauthorized` means the token is dead** - re-authenticate as the same player,
+    // keeping the identity so it does not become a new account. `NoSession` means there is
+    // nothing cached to check. `Ok` means the token is alive and the session has been
+    // extended by the backend.
+    //
+    // **This wraps core functionality rather than being the only copy.** The executor needs
+    // the same check to pre-check a token before dispatch, so the logic lives in `core` and
+    // both this and the executor call it. A facade that owned the only copy would make the
+    // executor either duplicate it or reach through the facade.
+    //
+    // **The SDK does not ping on every call.** `last_active_at` is persisted per player and
+    // is server time, so the executor can pre-check against the 12-hour window without a
+    // round trip and only ping when the token is old enough to be worth doubting. Calling
+    // this directly is for a game that wants certainty at a specific moment - before a
+    // purchase, say - not for every frame.
+    //
+    // Returns the id the executor assigned. The callback fires on the thread that calls
+    // `Client::Update()` (D5).
+    RequestId CheckSession(std::function<void(Result<Empty>)> on_done);
+
+    // One per player-scoped module. Forward-declared here, so including this header pulls in
+    // no module header; each module owns its own facade definition.
+    //
+    // Constructed on first call, so the accessor always returns a valid reference and there
+    // is no null case. A module that is not linked is a link error, not a runtime null.
+    //
+    // The `Get` prefix is deliberate: `player.Broadcasts()` reads as "fetch the broadcasts",
+    // which is an API call. `GetBroadcastsFacade()` cannot be misread.
+    BroadcastsFacade& GetBroadcastsFacade();
+
+private:
+    // Only `Client` constructs a handle, because only it knows which ULIDs are cached.
+    friend class Client;
+
+    Player(Client& client, std::string player_ulid);
+
+    Client*     m_client = nullptr;
+    std::string m_player_ulid;
+};
+
+} // namespace lootlocker

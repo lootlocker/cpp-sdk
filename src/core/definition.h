@@ -321,14 +321,12 @@ RequestId Send(Client& client, const typename Def::Request& request,
         });
 }
 
-// The current-player overload: the client's active player, so the established call shape
-// keeps working.
+// The game-scoped overload: no player, so no session token is attached.
 //
-// **Not game-scoped, and the first version got this wrong.** Passing an empty ULID here made
-// every `requires_session` request that used this overload go out unauthenticated - a silent
-// 401 for any definition written against the shape the SDK already had. Game-scoped requests
-// are the ones that declare `kRequiresSession = false`, and those send no token whatever the
-// ULID is; the ULID only says *whose* token to attach.
+// **There is no current-player overload.** An earlier version defaulted to the client's
+// active player, which is the "default player" concept D29 rejects: a request is either made
+// in the explicit context of a player, or it is game-scoped and says so. Player-scoped
+// requests go through a facade, which passes its own ULID to the 4-arg overload above.
 //
 // Declared after the player-scoped one because it delegates to it, and a template cannot
 // call a function that is not yet declared.
@@ -336,9 +334,7 @@ template <typename Def>
 RequestId Send(Client& client, const typename Def::Request& request,
                ResponseCallback<Def> on_done)
 {
-    const Optional<std::string> active = client.ActivePlayer();
-    return Send<Def>(client, request, active.has_value() ? *active : std::string(),
-                     std::move(on_done));
+    return Send<Def>(client, request, std::string(), std::move(on_done));
 }
 
 } // namespace core
