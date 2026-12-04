@@ -2,6 +2,7 @@
 
 #include <lootlocker/json_builder.h>
 #include <lootlocker/json_value.h>
+#include <lootlocker/timezone.h>
 
 #include "json.h"
 
@@ -79,8 +80,7 @@ void to_json(JsonBuilder& b, const Session& s)
     b.Set("public_uid", s.public_uid);
     b.Set("player_name", s.player_name);
     b.Set("player_id", s.player_id);
-    b.Set("player_created_at", s.player_created_at);
-    b.Set("seen_before", s.seen_before);
+    b.Set("player_created_at", s.player_created_at);    b.Set("seen_before", s.seen_before);
     b.Set("check_grant_notifications", s.check_grant_notifications);
 }
 
@@ -162,11 +162,26 @@ bool FromJson(const JsonValue& j, PlayerRecord& out)
             !ReadOptionalString(session, "player_ulid", s.player_ulid, error) ||
             !ReadOptionalString(session, "public_uid", s.public_uid, error) ||
             !ReadOptionalString(session, "player_name", s.player_name, error) ||
-            !ReadOptionalString(session, "player_created_at", s.player_created_at, error) ||
             !ReadOptionalBool(session, "seen_before", s.seen_before, error) ||
             !ReadOptionalBool(session, "check_grant_notifications",
                               s.check_grant_notifications, error)) {
             return false;
+        }
+
+        // **A number, not an RFC3339 string.** This is the record decoder, not the wire
+        // decoder: the record is the SDK's own format and stores epoch seconds directly, so
+        // there is nothing to parse. `Session::from_json` is the one that parses RFC3339,
+        // because that is what the API sends.
+        //
+        // Optional, because a record written before this field existed has none. A present
+        // value of the wrong type is a corrupt record rather than an absent one, so it fails.
+        const JsonValue created_at = session["player_created_at"];
+        if (created_at.GetKind() != JsonValue::Kind::Invalid &&
+            created_at.GetKind() != JsonValue::Kind::Null) {
+            if (!created_at.IsInteger()) {
+                return false;
+            }
+            s.player_created_at = created_at.AsInt64();
         }
 
         // **Required, not "assign when it happens to be unsigned".** `player_id` is required
