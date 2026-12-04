@@ -272,11 +272,15 @@ void Client::SetSession(const Session& session)
         record.white_label_token = existing->white_label_token;
     }
 
-    // **The staging identifier is carried into the record.** `auth::StartGuestSession`
-    // writes it under the flat key before the request is sent, because the ULID is not known
-    // until the response arrives - so this is the first moment the two can be joined. Without
-    // this the record has no identifier, and the next launch's guest start would generate a
-    // new one and create a new account even though the session was restored.
+    // **The staging identifier is carried into the record and then consumed.**
+    // `auth::StartGuestSession` writes it under the flat key before the request is sent,
+    // because the ULID is not known until the response arrives - so this is the first moment
+    // the two can be joined.
+    //
+    // **Erasing it is what makes a second guest start a new account.** Leaving it in place
+    // meant the next start read the same identifier and silently logged back in as the first
+    // player, so two local guests could never coexist. It is erased only after a successful
+    // read, so a failed authentication leaves it intact for the retry.
     //
     // The record's own value wins when it already has one: a restored player's identifier is
     // the one its account was created with, and the flat key may since have been overwritten
@@ -286,6 +290,7 @@ void Client::SetSession(const Session& session)
             std::string staged;
             if (writer->GetString(core::kGuestIdentifierKey, staged) && !staged.empty()) {
                 record.guest_identifier = staged;
+                writer->Erase(core::kGuestIdentifierKey);
             }
         }
     }

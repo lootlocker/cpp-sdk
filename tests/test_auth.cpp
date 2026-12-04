@@ -497,6 +497,61 @@ void TestGuestIdentifierIsReusedAcrossRestarts()
     }
 }
 
+// The staging identifier is consumed once a session arrives, so a second guest start creates
+// a new account rather than silently logging back in as the first player.
+//
+// **This is the test the first version was missing.** The key was copied into the record but
+// never erased, so `ResolveGuestIdentifier` read the same value on the next start and two
+// local guests could never coexist.
+void TestStagingIdentifierIsConsumed()
+{
+    TempFile file("consume");
+
+    std::shared_ptr<lootlocker::FileStateWriter> writer =
+        std::make_shared<lootlocker::FileStateWriter>(file.path);
+
+    Config config = MakeConfig();
+    config.state_writer = writer;
+
+    Fixture f(config);
+    lootlocker::auth::StartGuestSession(*f.client, [](Result<Session>) {});
+    f.client->Update();
+
+    const IHttpTransport::Request* sent = f.Sent();
+    CHECK(sent != nullptr);
+    if (sent == nullptr) {
+        return;
+    }
+    const std::string first_identifier = FieldFromBody(sent->body, "player_identifier");
+    CHECK(!first_identifier.empty());
+
+    // Before the response, the identifier is staged - a crash here must not orphan the
+    // account the server is about to create.
+    CHECK(writer->Has("lootlocker_guest_identifier"));
+
+    f.transport->Complete(f.transport->Order().front(), 200, kSessionBody);
+    f.client->Update();
+
+    // After the session arrives it has moved into the record and the slot is empty.
+    CHECK(!writer->Has("lootlocker_guest_identifier"));
+
+    // A second start therefore generates a fresh identifier rather than reusing the first.
+    lootlocker::auth::StartGuestSession(*f.client, [](Result<Session>) {});
+    f.client->Update();
+
+    // `Sent()` returns the first request, so the second one is looked up by its own id.
+    const std::deque<IHttpTransport::TransferId>& order = f.transport->Order();
+    CHECK_EQ_INT(static_cast<long long>(order.size()), 2);
+    if (order.size() != 2) {
+        return;
+    }
+    const IHttpTransport::Request* second = f.transport->FindRequest(order[1]);
+    CHECK(second != nullptr);
+    if (second != nullptr) {
+        CHECK(FieldFromBody(second->body, "player_identifier") != first_identifier);
+    }
+}
+
 // An explicit identifier wins over the persisted one, and is persisted itself.
 void TestExplicitIdentifierWinsAndPersists()
 {
@@ -713,6 +768,7 @@ int main()
     TestTimezoneFallsBackToTheSystem();
     TestInjectedProviderWins();
     TestGuestIdentifierIsReusedAcrossRestarts();
+    TestStagingIdentifierIsConsumed();
     TestExplicitIdentifierWinsAndPersists();
     TestNullWriterGeneratesNewIdentifierEachTime();
     TestPlatformNames();

@@ -213,7 +213,7 @@ void TestMetadataIsWrittenFirst()
     }
 
     // The very first write is the metadata record, before any per-player key.
-    CHECK_EQ(writer->writes[0], "players");
+    CHECK_EQ(writer->writes[0], "lootlocker_players");
 }
 
 // A player with an identity but no session is a real state: restored, not yet authenticated.
@@ -446,26 +446,118 @@ void TestLegacyKeyIsKept()
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        writer->SetString("guest_identifier", "staged-account");
+        writer->SetString("lootlocker_guest_identifier", "staged-account");
     }
 
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
     PlayerStore store(Resolver(writer));
     store.Restore();
 
-    CHECK(writer->Has("guest_identifier"));
+    CHECK(writer->Has("lootlocker_guest_identifier"));
 
     std::string staged;
-    CHECK(writer->GetString("guest_identifier", staged));
+    CHECK(writer->GetString("lootlocker_guest_identifier", staged));
     CHECK_EQ(staged, "staged-account");
 
     // And it is not a player: the metadata list is what says which records exist.
     CHECK_EQ_INT(static_cast<long long>(store.ListPlayers().size()), 0);
 }
 
-// A null writer means the store works in memory and persists nothing.
-void TestNullWriter()
+// `last_active_at` round-trips. A value that is written but never read back is worse than
+// one that is not written at all, because it looks like it works.
+void TestLastActiveAtRoundTrips()
 {
+    TempFile file("last-active");
+
+    {
+        std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+        PlayerStore store(Resolver(writer));
+
+        PlayerRecord record;
+        record.player_ulid    = "ULID1";
+        record.last_active_at = 1764849600;
+        store.Save(record);
+    }
+
+    std::shared_ptr<FileStateWriter> reopened = std::make_shared<FileStateWriter>(file.path);
+    PlayerStore store(Resolver(reopened));
+    store.Restore();
+
+    const PlayerRecord* found = store.Find("ULID1");
+    CHECK(found != nullptr);
+    if (found != nullptr) {
+        CHECK_EQ_INT(static_cast<long long>(found->last_active_at), 1764849600);
+    }
+}
+
+// A present `session` that is not an object is a corrupt record, not an identity-only one.
+//
+// Treating it as "no session" would make a damaged cache look like a player who simply has
+// not authenticated yet, and the caller would re-authenticate instead of surfacing the
+// invalid cache.
+void TestNonObjectSessionIsRejected()
+{
+    TempFile file("bad-session");
+
+    {
+        std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+        writer->SetString("lootlocker_players", R"({"version":1,"players":["ULID1"]})");
+        writer->SetString("lootlocker_player_ULID1",
+                          R"({"version":1,"player_ulid":"ULID1","session":"not-an-object"})");
+    }
+
+    std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+    PlayerStore store(Resolver(writer));
+    store.Restore();
+
+    // Listed, because the metadata names it, but not loaded - the record is rejected.
+    CHECK_EQ_INT(static_cast<long long>(store.ListPlayers().size()), 1);
+    CHECK(store.Find("ULID1") == nullptr);
+}
+
+// `player_id` is required on `Session`, so a missing one is a malformed record rather than a
+// session with id 0. Silently defaulting it would accept a corrupt cache and lose the real
+// player identity.
+void TestMissingPlayerIdIsRejected()
+{
+    TempFile file("no-player-id");
+
+    {
+        std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+        writer->SetString("lootlocker_players", R"({"version":1,"players":["ULID1"]})");
+        writer->SetString(
+            "lootlocker_player_ULID1",
+            R"({"version":1,"player_ulid":"ULID1","session":{"session_token":"tok-1"}})");
+    }
+
+    std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+    PlayerStore store(Resolver(writer));
+    store.Restore();
+
+    CHECK(store.Find("ULID1") == nullptr);
+}
+
+// Every SDK-owned key carries the prefix, so the SDK's state cannot collide with an adopter's
+// own keys in the same writer.
+void TestKeysArePrefixed()
+{
+    std::shared_ptr<RecordingWriter> writer = std::make_shared<RecordingWriter>();
+    PlayerStore store(Resolver(writer));
+
+    PlayerRecord record;
+    record.player_ulid = "ULID1";
+    record.session     = MakeSession("ULID1", "tok-1");
+    store.Save(record);
+
+    CHECK_EQ_INT(static_cast<long long>(writer->writes.size()), 2);
+    if (writer->writes.size() == 2) {
+        CHECK_EQ(writer->writes[0], "lootlocker_players");
+        CHECK_EQ(writer->writes[1], "lootlocker_player_ULID1");
+    }
+}
+
+// A null writer means the store works in memory and persists nothing.
+void TestNullWriter(){
     std::shared_ptr<NullStateWriter> writer = std::make_shared<NullStateWriter>();
     PlayerStore store(Resolver(writer));
 
@@ -503,8 +595,8 @@ void TestOneWritePerPlayer()
     // Two writes: the metadata record, then the player record. Not twelve.
     CHECK_EQ_INT(static_cast<long long>(writer->writes.size()), 2);
     if (writer->writes.size() == 2) {
-        CHECK_EQ(writer->writes[0], "players");
-        CHECK_EQ(writer->writes[1], "player_ULID1");
+        CHECK_EQ(writer->writes[0], "lootlocker_players");
+        CHECK_EQ(writer->writes[1], "lootlocker_player_ULID1");
     }
 }
 
@@ -523,7 +615,7 @@ void TestRecordCarriesVersion()
     store.Save(record);
 
     std::string text;
-    CHECK(writer->GetString("player_ULID1", text));
+    CHECK(writer->GetString("lootlocker_player_ULID1", text));
     CHECK(text.find("\"version\":1") != std::string::npos);
 }
 
@@ -534,8 +626,8 @@ void TestUnknownVersionIsSkipped()
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        writer->SetString("players", R"({"version":1,"players":["ULID1"]})");
-        writer->SetString("player_ULID1", R"({"version":99,"player_ulid":"ULID1"})");
+        writer->SetString("lootlocker_players", R"({"version":1,"players":["ULID1"]})");
+        writer->SetString("lootlocker_player_ULID1", R"({"version":99,"player_ulid":"ULID1"})");
     }
 
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
@@ -640,6 +732,10 @@ int main()
     TestReplacementClearsStaleFields();
     TestErase();
     TestLegacyKeyIsKept();
+    TestLastActiveAtRoundTrips();
+    TestNonObjectSessionIsRejected();
+    TestMissingPlayerIdIsRejected();
+    TestKeysArePrefixed();
     TestNullWriter();
     TestClientRestore();
     TestRestoreIsExplicit();
