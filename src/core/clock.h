@@ -27,6 +27,21 @@ public:
     // Monotonic milliseconds. Never wall-clock: a system clock adjustment must not make a
     // back-off fire early or a timeout fire late.
     virtual std::int64_t NowMs() = 0;
+
+    // Wall-clock seconds since the Unix epoch, in UTC.
+    //
+    // **A second method rather than reusing `NowMs()`**, because the two answer different
+    // questions and only one of them may be monotonic. Back-off and timeouts need a clock
+    // that cannot jump; session validity needs a clock that agrees with the server's, and
+    // the server's `Date` header is wall-clock UTC. Using `NowMs()` for the second would
+    // compare a monotonic count against a wall-clock timestamp, which is meaningless.
+    //
+    // **UTC, not local time.** The backend is in UTC, so `last_active_at` is UTC epoch
+    // seconds; comparing it against a local-time value would be off by the machine's offset.
+    // A machine whose clock is wrong still gets a wrong answer, which is why
+    // `IsSessionTrustworthy` treats a `now` before `last_active_at` as untrustworthy rather
+    // than trusting a value that cannot be right.
+    virtual std::int64_t NowUtcSeconds() = 0;
 };
 
 class SteadyClock : public Clock {
@@ -35,6 +50,13 @@ public:
     {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    std::int64_t NowUtcSeconds() override
+    {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
             .count();
     }
 };

@@ -29,11 +29,17 @@ namespace {
 class FakeClock : public Clock {
 public:
     std::int64_t NowMs() override { return m_now; }
+    std::int64_t NowUtcSeconds() override { return m_now_utc; }
     void Advance(std::int64_t ms) { m_now += ms; }
     void AdvanceSeconds(int seconds) { m_now += static_cast<std::int64_t>(seconds) * 1000; }
 
+    // Wall-clock time is advanced separately, because the two clocks answer different
+    // questions and a test that wants to move one must not move the other.
+    void AdvanceUtcSeconds(std::int64_t seconds) { m_now_utc += seconds; }
+
 private:
-    std::int64_t m_now = 1000;   // non-zero, so "not set" is distinguishable
+    std::int64_t m_now     = 1000;   // non-zero, so "not set" is distinguishable
+    std::int64_t m_now_utc = 1764849600;   // 2026-12-04T10:00:00Z
 };
 
 // A logger that records what it was given, so the obfuscation path can be asserted on.
@@ -1200,10 +1206,12 @@ void TestFailedStartDoesNotBurnQuota()
 class ZeroOriginClock : public Clock {
 public:
     std::int64_t NowMs() override { return m_now; }
+    std::int64_t NowUtcSeconds() override { return m_now_utc; }
     void Advance(std::int64_t ms) { m_now += ms; }
 
 private:
-    std::int64_t m_now = 0;
+    std::int64_t m_now     = 0;
+    std::int64_t m_now_utc = 1764849600;   // 2026-12-04T10:00:00Z
 };
 
 void TestZeroOriginClockStillAdvances()

@@ -273,4 +273,130 @@ std::string ResolveTimezone(TimezoneProvider* provider, const std::string& overr
     return kDefaultIanaTimezone;
 }
 
+namespace {
+
+// Reads exactly `count` digits at `at`, advancing it. Returns false on a non-digit.
+bool ReadDigits(const std::string& text, std::size_t& at, std::size_t count, int& out)
+{
+    if (at + count > text.size()) {
+        return false;
+    }
+
+    int value = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const char c = text[at + i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        value = value * 10 + (c - '0');
+    }
+
+    at += count;
+    out = value;
+    return true;
+}
+
+// Days since the Unix epoch for a civil date, proleptic Gregorian.
+//
+// **Howard Hinnant's `days_from_civil`, not a hand-rolled leap-year loop.** The loop is the
+// version that gets 1900 and 2100 wrong, and a session timestamp is not worth rediscovering
+// that. The algorithm is exact for every year the calendar is defined for.
+std::int64_t DaysFromCivil(int year, int month, int day)
+{
+    year -= month <= 2 ? 1 : 0;
+    const std::int64_t era = (year >= 0 ? year : year - 399) / 400;
+    const std::int64_t yoe = year - era * 400;                                    // [0, 399]
+    const std::int64_t doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    const std::int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;               // [0, 146096]
+    return era * 146097 + doe - 719468;
+}
+
+} // namespace
+
+bool TryParseRfc3339(const std::string& text, std::int64_t& out)
+{
+    // `YYYY-MM-DDTHH:MM:SS` is 19 characters, and the shortest legal form ends there plus a
+    // `Z`. Anything shorter cannot be a timestamp, so it is rejected before indexing.
+    if (text.size() < 20) {
+        return false;
+    }
+
+    std::size_t at = 0;
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+
+    if (!ReadDigits(text, at, 4, year) || text[at++] != '-' ||
+        !ReadDigits(text, at, 2, month) || text[at++] != '-' ||
+        !ReadDigits(text, at, 2, day)) {
+        return false;
+    }
+
+    // The separator is `T` in RFC3339, but a lowercase `t` is legal and some servers send a
+    // space. Accepting all three costs one comparison and avoids a decode failure that looks
+    // like a corrupt record.
+    if (text[at] != 'T' && text[at] != 't' && text[at] != ' ') {
+        return false;
+    }
+    ++at;
+
+    if (!ReadDigits(text, at, 2, hour) || text[at++] != ':' ||
+        !ReadDigits(text, at, 2, minute) || text[at++] != ':' ||
+        !ReadDigits(text, at, 2, second)) {
+        return false;
+    }
+
+    // A fractional second is legal and is truncated rather than rounded: the SDK compares
+    // whole seconds, and rounding up could make a token look one second younger than it is.
+    if (at < text.size() && text[at] == '.') {
+        ++at;
+        const std::size_t start = at;
+        while (at < text.size() && text[at] >= '0' && text[at] <= '9') {
+            ++at;
+        }
+        if (at == start) {
+            return false;   // a '.' with no digits after it
+        }
+    }
+
+    // The offset. `Z` is UTC; `+HH:MM`/`-HH:MM` is applied so the result is always UTC.
+    std::int64_t offset_seconds = 0;
+    if (at < text.size() && (text[at] == 'Z' || text[at] == 'z')) {
+        ++at;
+    } else if (at < text.size() && (text[at] == '+' || text[at] == '-')) {
+        const bool negative = text[at] == '-';
+        ++at;
+
+        int offset_hour = 0, offset_minute = 0;
+        if (!ReadDigits(text, at, 2, offset_hour) || text[at++] != ':' ||
+            !ReadDigits(text, at, 2, offset_minute)) {
+            return false;
+        }
+
+        offset_seconds = static_cast<std::int64_t>(offset_hour) * 3600 +
+                         static_cast<std::int64_t>(offset_minute) * 60;
+        if (negative) {
+            offset_seconds = -offset_seconds;
+        }
+    } else {
+        return false;   // no offset: not RFC3339
+    }
+
+    // Trailing characters are a shape the API does not send, so they are a failure rather
+    // than something to ignore - ignoring them would hide a contract change.
+    if (at != text.size()) {
+        return false;
+    }
+
+    // Range checks. A month of 13 or a day of 32 would otherwise roll over silently into the
+    // next month, which is the kind of wrong answer that looks plausible.
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 ||
+        second > 60) {
+        return false;
+    }
+
+    const std::int64_t days = DaysFromCivil(year, month, day);
+    out = days * 86400 + static_cast<std::int64_t>(hour) * 3600 +
+          static_cast<std::int64_t>(minute) * 60 + second - offset_seconds;
+    return true;
+}
+
 } // namespace lootlocker

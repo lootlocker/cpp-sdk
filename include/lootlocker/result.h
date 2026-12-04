@@ -46,6 +46,11 @@ enum class ErrorCode {
 
     // The platform cannot do this. Example: refreshing a guest session.
     Unsupported,
+
+    // The player has no live session: nothing cached for that ULID, or the session ended.
+    // The caller authenticates, or re-authenticates as the same player keeping the identity
+    // so it does not become a new account (D29).
+    NoSession,
 };
 
 // A human-readable name for a code, for logs. Never null.
