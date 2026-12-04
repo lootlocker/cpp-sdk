@@ -90,6 +90,13 @@ target_link_libraries(test_player_store PRIVATE LootLocker::core lootlocker_comp
 target_include_directories(test_player_store PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME player_store COMMAND test_player_store)
 
+# Session validity (T14a). `src/core` is on the include path because the check is internal
+# (D18) - an adopter reaches it through `Player::CheckSession()`.
+add_executable(test_session_validity test_session_validity.cpp)
+target_link_libraries(test_session_validity PRIVATE LootLocker::core lootlocker_compile_options)
+target_include_directories(test_session_validity PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+add_test(NAME session_validity COMMAND test_session_validity)
+
 # Guest auth (T14). Links the auth module, so it exercises the real module target rather
 # than reaching into `core` directly.
 if(TARGET LootLocker::auth)

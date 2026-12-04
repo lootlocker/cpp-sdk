@@ -20,11 +20,17 @@ namespace {
 class FakeClock : public Clock {
 public:
     std::int64_t NowMs() override { return m_now; }
+    std::int64_t NowUtcSeconds() override { return m_now_utc; }
     void Advance(std::int64_t ms) { m_now += ms; }
     void AdvanceSeconds(int seconds) { m_now += static_cast<std::int64_t>(seconds) * 1000; }
 
+    // Wall-clock time is advanced separately, because the two clocks answer different
+    // questions and a test that wants to move one must not move the other.
+    void AdvanceUtcSeconds(std::int64_t seconds) { m_now_utc += seconds; }
+
 private:
-    std::int64_t m_now = 1000000;   // non-zero, so "not set" is distinguishable
+    std::int64_t m_now     = 1000000;   // non-zero, so "not set" is distinguishable
+    std::int64_t m_now_utc = 1764849600;   // 2026-12-04T10:00:00Z
 };
 
 // The limiter is told deltas and never reads the clock, so a test drives it by ticking.
