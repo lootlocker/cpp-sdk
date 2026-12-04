@@ -27,6 +27,17 @@
 namespace lootlocker {
 namespace core {
 
+// The prefix every SDK-owned key carries, **without a trailing separator**. The separator is
+// added where the key is built, so the prefix and the separator are two decisions rather than
+// one string that has to be read carefully to see where it ends.
+//
+// **A broader prefix is the adopter's job, in their `IStateWriter`.** A game that wants all
+// its LootLocker data under its own namespace implements that in the writer it injects,
+// because the writer is the only thing that knows the storage layout. Putting it in the SDK
+// would mean the SDK guessing at a layout it does not own, and it would make the prefix
+// unchangeable without a rebuild.
+extern const char* const kKeyPrefix;
+
 // The key holding the guest identifier to send on the *next* guest authentication.
 //
 // **A staging slot, consumed on use, not a per-player key.** The identifier is chosen before
@@ -39,19 +50,10 @@ namespace core {
 // **clears this key**. The next guest start then finds nothing staged and generates a fresh
 // one, which is what makes multiple local guests work: one flat key cannot represent two, and
 // the second start would otherwise overwrite the first and orphan that player's account.
-extern const char* const kGuestIdentifierKey;
-
-// The prefix every key the SDK writes carries.
 //
-// **Defined once here rather than spelled at each use site**, so a typo is a compile error
-// rather than a silently missing key.
-//
-// **A broader prefix is the adopter's job, in their `IStateWriter`.** A game that wants all
-// its LootLocker data under its own namespace implements that in the writer it injects,
-// because the writer is the only thing that knows the storage layout. Putting it in the SDK
-// would mean the SDK guessing at a layout it does not own, and it would make the prefix
-// unchangeable without a rebuild.
-extern const char* const kKeyPrefix;
+// **The value already carries the prefix**, so every caller - auth, the client and the store -
+// gets the same key without having to remember to apply it.
+extern const std::string kGuestIdentifierKey;
 
 // What the store knows about one player.
 //
