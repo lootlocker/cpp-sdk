@@ -28,9 +28,9 @@ namespace {
 //
 // **This is the staging value, not the player's copy.** It is written before the request is
 // sent, because the ULID is not known until the response arrives. `Client::SetSession` then
-// copies it into the player's record, which is where it lives from then on. The store does
-// not delete this key: it is what the next guest start reads.
-const char* const kGuestIdentifierKey = core::kGuestIdentifierKey;
+// copies it into the player's record and clears this key, so the next guest start generates a
+// fresh identifier rather than logging back in as the same player.
+const std::string& kGuestIdentifierKey = core::kGuestIdentifierKey;
 
 // A guest identifier: a UUID-shaped random string.
 //

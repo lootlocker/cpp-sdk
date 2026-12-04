@@ -12,22 +12,37 @@
 namespace lootlocker {
 namespace core {
 
-const char* const kKeyPrefix = "lootlocker_";
-
-// **The value already carries the prefix**, so every caller - auth, the client and the store -
-// gets the same key without having to remember to apply it. A key that is prefixed at some
-// call sites and not others is worse than no prefix at all: it silently splits the state in
-// two.
-const char* const kGuestIdentifierKey = "lootlocker_guest_identifier";
+// The prefix every SDK-owned key carries, **without a trailing separator**. The separator is
+// added where the key is built, so the prefix and the separator are two decisions rather than
+// one string that has to be read carefully to see where it ends.
+const char* const kKeyPrefix = "lootlocker";
 
 namespace {
+
+// The separator between the prefix and the key's own name.
+const char* const kKeySeparator = "_";
+
+// The per-player key's own prefix, before the ULID.
+const char* const kPlayerKeyPrefix = "player_";
+
+// The metadata record's own name.
+const char* const kMetadataKeyName = "players";
+
+// The guest identifier's own name.
+const char* const kGuestIdentifierKeyName = "guest_identifier";
+
+// Builds a prefixed key from its own name.
+std::string PrefixedKey(const std::string& name)
+{
+    return std::string(kKeyPrefix) + kKeySeparator + name;
+}
 
 // The metadata record: the saved ULIDs, in order, plus a format version.
 //
 // **One key holding one JSON document**, not a delimited string. A delimiter has to be
 // chosen to be impossible in the values, and `FileStateWriter` sanitises newlines - which is
 // how the first attempt at this silently flattened two players into one entry.
-const char* const kMetadataKey = "lootlocker_players";
+const std::string kMetadataKey = PrefixedKey(kMetadataKeyName);
 
 // The format version. Present so a future layout change can be migrated rather than guessed
 // at; the flat-key layout had nowhere to record one, which is why the legacy key had to be
@@ -41,10 +56,16 @@ constexpr int kFormatVersion = 1;
 // player was twelve full rewrites and a crash between any two left a half-written record.
 std::string PlayerKey(const std::string& ulid)
 {
-    return std::string(kKeyPrefix) + "player_" + ulid;
+    return PrefixedKey(std::string(kPlayerKeyPrefix) + ulid);
 }
 
 } // namespace
+
+// **The value already carries the prefix**, so every caller - auth, the client and the store -
+// gets the same key without having to remember to apply it. A key that is prefixed at some
+// call sites and not others is worse than no prefix at all: it silently splits the state in
+// two.
+const std::string kGuestIdentifierKey = PrefixedKey(kGuestIdentifierKeyName);
 
 } // namespace core
 
