@@ -12,7 +12,13 @@
 namespace lootlocker {
 namespace core {
 
-const char* const kGuestIdentifierKey = "guest_identifier";
+const char* const kKeyPrefix = "lootlocker_";
+
+// **The value already carries the prefix**, so every caller - auth, the client and the store -
+// gets the same key without having to remember to apply it. A key that is prefixed at some
+// call sites and not others is worse than no prefix at all: it silently splits the state in
+// two.
+const char* const kGuestIdentifierKey = "lootlocker_guest_identifier";
 
 namespace {
 
@@ -21,7 +27,7 @@ namespace {
 // **One key holding one JSON document**, not a delimited string. A delimiter has to be
 // chosen to be impossible in the values, and `FileStateWriter` sanitises newlines - which is
 // how the first attempt at this silently flattened two players into one entry.
-const char* const kMetadataKey = "players";
+const char* const kMetadataKey = "lootlocker_players";
 
 // The format version. Present so a future layout change can be migrated rather than guessed
 // at; the flat-key layout had nowhere to record one, which is why the legacy key had to be
@@ -35,7 +41,7 @@ constexpr int kFormatVersion = 1;
 // player was twelve full rewrites and a crash between any two left a half-written record.
 std::string PlayerKey(const std::string& ulid)
 {
-    return "player_" + ulid;
+    return std::string(kKeyPrefix) + "player_" + ulid;
 }
 
 } // namespace
@@ -70,6 +76,12 @@ void to_json(JsonBuilder& b, const PlayerRecord& r)
     b.Set("white_label_email", r.white_label_email);
     b.Set("white_label_token", r.white_label_token);
 
+    // Server time, from the response's `Date` header. Persisted because it is what orders
+    // cached players by last activity across a restart - a value that is written but never
+    // read back is worse than one that is not written at all, because it looks like it works.
+    b.Set("last_active_at", r.last_active_at);
+
+
     if (r.session.has_value()) {
         b.Set("session", *r.session);
     }
@@ -98,8 +110,31 @@ bool FromJson(const JsonValue& j, PlayerRecord& out)
         return false;
     }
 
+    // Optional, because a record written before this field existed has none. A present value
+    // of the wrong type is a corrupt record rather than an absent one, so it fails.
+    //
+    // `Invalid` is what `operator[]` returns for a missing key, and `Null` is an explicit
+    // JSON null; both mean "not present" here.
+    const JsonValue last_active = j["last_active_at"];
+    if (last_active.GetKind() != JsonValue::Kind::Invalid &&
+        last_active.GetKind() != JsonValue::Kind::Null) {
+        if (!last_active.IsInteger()) {
+            return false;
+        }
+        out.last_active_at = last_active.AsInt64();
+    }
+
+    // **A present `session` that is not an object is a corrupt record, not an identity-only
+    // one.** Treating it as "no session" would make a damaged cache look like a player who
+    // simply has not authenticated yet, and the caller would re-authenticate instead of
+    // surfacing the invalid cache. An *absent* field is the legitimate identity-only case.
     const JsonValue session = j["session"];
-    if (session.GetKind() == JsonValue::Kind::Object) {
+    if (session.GetKind() != JsonValue::Kind::Invalid &&
+        session.GetKind() != JsonValue::Kind::Null) {
+        if (session.GetKind() != JsonValue::Kind::Object) {
+            return false;
+        }
+
         Session s;
         if (!ReadRequiredString(session, "session_token", s.session_token, error) ||
             !ReadOptionalString(session, "player_identifier", s.player_identifier, error) ||
@@ -113,9 +148,12 @@ bool FromJson(const JsonValue& j, PlayerRecord& out)
             return false;
         }
 
-        const JsonValue player_id = session["player_id"];
-        if (player_id.IsUnsigned()) {
-            s.player_id = player_id.AsUInt64();
+        // **Required, not "assign when it happens to be unsigned".** `player_id` is required
+        // on `Session` (see `session.h`), so a missing, signed or wrong-typed value is a
+        // malformed record rather than a session with id 0. Silently defaulting it would
+        // accept a corrupt cache and lose the real player identity.
+        if (!ReadRequiredUInt64(session, "player_id", s.player_id, error)) {
+            return false;
         }
 
         out.session = s;

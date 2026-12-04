@@ -410,8 +410,8 @@ void TestStoreFollowsWriterSwap()
     session.player_ulid   = "ULID1";
     client.SetSession(session);
 
-    CHECK(first->Has("player_ULID1"));
-    CHECK(!second->Has("player_ULID1"));
+    CHECK(first->Has("lootlocker_player_ULID1"));
+    CHECK(!second->Has("lootlocker_player_ULID1"));
 
     // Swap, then save again. The second writer must receive it.
     client.SetStateWriter(second);
@@ -421,8 +421,8 @@ void TestStoreFollowsWriterSwap()
     updated.player_ulid   = "ULID2";
     client.SetSession(updated);
 
-    CHECK(second->Has("player_ULID2"));
-    CHECK(!first->Has("player_ULID2"));
+    CHECK(second->Has("lootlocker_player_ULID2"));
+    CHECK(!first->Has("lootlocker_player_ULID2"));
 
     // And the store reads through the new writer too, not the one it was built with.
     std::shared_ptr<FileStateWriter> reopened = std::make_shared<FileStateWriter>(second_file.path);
