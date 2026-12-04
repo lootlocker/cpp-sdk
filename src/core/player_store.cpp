@@ -48,7 +48,12 @@ const std::string kMetadataKey = PrefixedKey(kMetadataKeyName);
 // The format version. Present so a future layout change can be migrated rather than guessed
 // at; the flat-key layout had nowhere to record one, which is why the legacy key had to be
 // deleted and hoped about.
-constexpr int kFormatVersion = 1;
+//
+// **Version 2: `player_created_at` is epoch seconds, not an RFC3339 string.** Version 1 wrote
+// the string straight through. A version-1 record is migrated on read rather than rejected,
+// because rejecting it would make an upgrade skip the whole player record and lose the cached
+// identity and session - the exact failure D8 exists to prevent.
+constexpr int kFormatVersion = 2;
 
 // One key per player, holding that player's record as a JSON document.
 //
@@ -117,7 +122,16 @@ bool FromJson(const JsonValue& j, PlayerRecord& out)
     }
 
     const JsonValue version = j["version"];
-    if (!version.IsInteger() || version.AsInt64() != kFormatVersion) {
+    if (!version.IsInteger()) {
+        return false;
+    }
+
+    // **Version 1 is migrated, not rejected.** It wrote `player_created_at` as an RFC3339
+    // string; version 2 stores epoch seconds. Rejecting a version-1 record would make an
+    // upgrade skip the whole player and lose the cached identity and session, which is the
+    // exact failure D8 exists to prevent.
+    const std::int64_t record_version = version.AsInt64();
+    if (record_version != 1 && record_version != kFormatVersion) {
         return false;
     }
 
@@ -168,20 +182,27 @@ bool FromJson(const JsonValue& j, PlayerRecord& out)
             return false;
         }
 
-        // **A number, not an RFC3339 string.** This is the record decoder, not the wire
-        // decoder: the record is the SDK's own format and stores epoch seconds directly, so
-        // there is nothing to parse. `Session::from_json` is the one that parses RFC3339,
-        // because that is what the API sends.
+        // **A number in version 2, an RFC3339 string in version 1.** This is the record
+        // decoder, not the wire decoder: the record is the SDK's own format and stores epoch
+        // seconds directly. Version 1 wrote the wire string straight through, so it is parsed
+        // here rather than rejected - a rejected record loses the whole player.
         //
         // Optional, because a record written before this field existed has none. A present
         // value of the wrong type is a corrupt record rather than an absent one, so it fails.
         const JsonValue created_at = session["player_created_at"];
         if (created_at.GetKind() != JsonValue::Kind::Invalid &&
             created_at.GetKind() != JsonValue::Kind::Null) {
-            if (!created_at.IsInteger()) {
+            if (created_at.IsInteger()) {
+                s.player_created_at = created_at.AsInt64();
+            } else if (record_version == 1 && created_at.GetKind() == JsonValue::Kind::String) {
+                std::int64_t migrated = 0;
+                if (!TryParseRfc3339(created_at.AsString(), migrated)) {
+                    return false;
+                }
+                s.player_created_at = migrated;
+            } else {
                 return false;
             }
-            s.player_created_at = created_at.AsInt64();
         }
 
         // **Required, not "assign when it happens to be unsigned".** `player_id` is required
