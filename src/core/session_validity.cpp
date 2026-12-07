@@ -111,16 +111,31 @@ RequestId CheckSession(Client& client, const std::string& player_ulid,
         error.code    = ErrorCode::NoSession;
         error.message = "no session cached for that player";
 
-        PendingRequest pending;
-        pending.method           = PingDef::kMethod;
-        pending.url              = std::string();
-        pending.requires_session = false;
-        pending.player_ulid      = player_ulid;
+        Completion completion;
+        completion.error = error;
+        GetExecutor(client).DeliverLater(completion, [on_done](const Completion& c) {
+            on_done(Result<Empty>::Fail(c.error));
+        });
+        return RequestId();
+    }
 
-        return GetExecutor(client).Submit(
-            std::move(pending), [on_done, error](const Completion&) {
-                on_done(Result<Empty>::Fail(error));
-            });
+    // **The fast path: a token that was active recently is trusted without a round trip.**
+    // This is what makes the trust window worth having. The backend extends the session on
+    // every successful call, so `last_active_at` is when the 12-hour TTL started counting -
+    // and a token inside the 3-hour window is almost certainly alive.
+    //
+    // **The answer is still queued, not returned inline.** D5 says every callback fires from
+    // `Client::Update()`, and a caller that got this one synchronously would have a
+    // re-entrancy bug that only appears for players whose token happens to be fresh - the
+    // hardest kind to find.
+    const Optional<std::int64_t> last_active = client.GetPlayerLastActiveAt(player_ulid);
+    if (last_active.has_value() &&
+        IsSessionTrustworthy(*last_active, client.GetServerTimeSeconds())) {
+        Completion completion;
+        GetExecutor(client).DeliverLater(completion, [on_done](const Completion&) {
+            on_done(Result<Empty>::Ok(Empty()));
+        });
+        return RequestId();
     }
 
     return Send<PingDef>(client, PingDef::Request(), player_ulid,

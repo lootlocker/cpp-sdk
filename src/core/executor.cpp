@@ -217,6 +217,15 @@ RequestId Executor::Submit(PendingRequest request, CompletionHandler on_done)
     return id;
 }
 
+void Executor::DeliverLater(Completion completion, CompletionHandler on_done)
+{
+    // **The same queue a rejected request uses**, because the mechanism is identical: a
+    // completion that is already decided, delivered on the next `Update()`. The only
+    // difference is that this one is a success.
+    m_rejected.push_back(
+        [handler = std::move(on_done), completion]() { handler(completion); });
+}
+
 void Executor::DrainRejected()
 {
     if (m_rejected.empty()) {

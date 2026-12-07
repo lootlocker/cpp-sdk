@@ -196,6 +196,19 @@ public:
     // wrong cannot make a token look fresher than it is.
     void MarkPlayerActive(const std::string& player_ulid, std::int64_t server_time);
 
+    // When a player was last active, as UTC epoch seconds, or empty when the player is
+    // unknown. `0` means "never active", which is not trustworthy.
+    Optional<std::int64_t> GetPlayerLastActiveAt(const std::string& player_ulid) const;
+
+    // The server's time as of the most recent response, in UTC epoch seconds.
+    //
+    // **The server's clock, not the local one.** `last_active_at` comes from a response's
+    // `Date` header, so comparing it against a local clock would be comparing two clocks - and
+    // a machine whose clock is wrong would get the answer wrong in the direction that matters.
+    // Falls back to the local UTC clock before the first response, which is the only moment
+    // there is nothing better to use.
+    std::int64_t GetServerTimeSeconds() const;
+
 private:
     // The correct form: the function is declared in `core` above, so the friend
     // declaration names it qualified rather than declaring a new one in this scope.
