@@ -5,20 +5,55 @@
 // that make that true rather than accidental - the window is a quarter of the backend TTL,
 // the margin is smaller than the window, and a clock that disagrees is not trusted.
 
+#include <lootlocker/client.h>
+#include <lootlocker/config.h>
+#include <lootlocker/fake_http_transport.h>
 #include <lootlocker/result.h>
+#include <lootlocker/session.h>
+#include <lootlocker/state_writer.h>
 #include <lootlocker/timezone.h>
 
 #include "session_validity.h"
 #include "test_harness.h"
 
+#include <cstdio>
+#include <memory>
+
 #include <cstdint>
 
 namespace {
 
+using lootlocker::Client;
+using lootlocker::Config;
+using lootlocker::FakeHttpTransport;
+using lootlocker::FileStateWriter;
+using lootlocker::Session;
 using lootlocker::core::IsSessionTrustworthy;
 using lootlocker::core::kSessionDoubtMarginSeconds;
 using lootlocker::core::kSessionTrustWindowSeconds;
 using lootlocker::core::kSessionTtlSeconds;
+
+// A scratch file that removes itself.
+struct TempFile {
+    std::string path;
+
+    explicit TempFile(const char* name)
+    {
+        path = std::string("test-validity-") + name + ".txt";
+        std::remove(path.c_str());
+    }
+
+    ~TempFile() { std::remove(path.c_str()); }
+};
+
+Config MakeConfig()
+{
+    Config config;
+    config.domain_key   = "testdomain";
+    config.game_key     = "testgamekey";
+    config.game_version = "1.0.0";
+    return config;
+}
 
 // The window is a quarter of the backend TTL, not the TTL itself.
 //
@@ -140,6 +175,57 @@ void TestImpossibleDateIsRejected()
     CHECK(lootlocker::TryParseRfc3339("2024-02-29T00:00:00Z", out));
 }
 
+// A token inside the trust window is trusted without a ping.
+//
+// **This is the behaviour finding 5 was about.** `last_active_at` being written is not enough:
+// something has to consult it, or the window is a value that is stored and never read. The
+// fast path is what makes the 3-hour window worth having.
+//
+// **The assertion is on the wire, not on `IsSessionTrustworthy`.** Testing the predicate
+// directly would pass whether or not `CheckSession` ever calls it - which is exactly the
+// sabotage that got through the first version of this test.
+void TestFreshTokenSkipsThePing()
+{
+    TempFile file("fast-path");
+
+    std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+    std::shared_ptr<FakeHttpTransport> transport = std::make_shared<FakeHttpTransport>();
+
+    Config config = MakeConfig();
+    config.state_writer = writer;
+    config.transport    = transport;
+
+    Client client(config);
+
+    Session session;
+    session.session_token = "tok-1";
+    session.player_ulid   = "ULID1";
+    client.SetSession(session);
+
+    // Last active one minute ago by the server's clock, which is well inside the 3-hour
+    // window.
+    const std::int64_t now = 1764849600;
+    client.MarkPlayerActive("ULID1", now - 60);
+
+    bool called = false;
+    lootlocker::core::CheckSession(client, "ULID1", [&](lootlocker::Result<lootlocker::Empty> r) {
+        called = true;
+        CHECK(r.Ok());
+    });
+    client.Update();
+
+    // Delivered, and nothing was sent: the fast path answered without a round trip.
+    CHECK(called);
+    CHECK(transport->Order().empty());
+}
+
+// A token past the trust window is not trusted, so the check pings.
+void TestStaleTokenIsNotTrusted()
+{
+    const std::int64_t now = 1764849600;
+    CHECK(!lootlocker::core::IsSessionTrustworthy(now - 4 * 60 * 60, now));
+}
+
 } // namespace
 
 int main()
@@ -155,5 +241,7 @@ int main()
     TestComparisonIsOnUtcValues();
     TestOutOfRangeOffsetIsRejected();
     TestImpossibleDateIsRejected();
+    TestFreshTokenSkipsThePing();
+    TestStaleTokenIsNotTrusted();
     return testing::Report();
 }

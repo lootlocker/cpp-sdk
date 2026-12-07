@@ -146,6 +146,17 @@ public:
     // reason.
     RequestId Submit(PendingRequest request, CompletionHandler on_done);
 
+    // Delivers a completion on the next `Update()` without sending anything.
+    //
+    // **For a decision the SDK can make locally.** `CheckSession` answers from the trust
+    // window when the token is fresh, and that answer still has to arrive from `Update()`
+    // like every other callback (D5) - a caller that got it synchronously would have a
+    // re-entrancy bug that only appears for players whose token happens to be fresh.
+    //
+    // `Submit` cannot express this: it either sends the request or rejects it with an error,
+    // and a locally-decided *success* is neither.
+    void DeliverLater(Completion completion, CompletionHandler on_done);
+
     // A frame's worth of work. Returns false when nothing is queued and nothing is in
     // flight, which is what lets a loop-less program terminate.
     bool Update();

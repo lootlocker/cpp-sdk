@@ -46,6 +46,14 @@ struct Client::Impl {
     // from at send time.
     std::unique_ptr<core::PlayerStore> players;
 
+    // The server's time as of the most recent response, in UTC epoch seconds. 0 means "no
+    // response yet", which is when the local clock is the only thing available.
+    //
+    // **The server's clock, not the local one**, because `last_active_at` is measured with it.
+    // Comparing a server timestamp against a local clock would be comparing two clocks, and a
+    // machine whose clock is wrong would get the answer wrong in the direction that matters.
+    std::int64_t server_time = 0;
+
     // The writer to use, constructing the default on first call.
     std::shared_ptr<IStateWriter> ResolveStateWriter() const
     {
@@ -188,6 +196,10 @@ Client::Client(const Config& config) : m_impl(new Impl())
         core::PlayerRecord record = *existing;
         record.last_active_at     = server_time;
         impl->players->Save(record);
+
+        // The response that carried this timestamp is also the freshest evidence of the
+        // server's clock, so it is what the next trust check compares against.
+        impl->server_time = server_time;
     };
 
     m_impl->executor.reset(new core::Executor(settings));
@@ -369,6 +381,31 @@ void Client::MarkPlayerActive(const std::string& player_ulid, std::int64_t serve
     core::PlayerRecord record = *existing;
     record.last_active_at     = server_time;
     m_impl->players->Save(record);
+
+    // The response that carried this timestamp is also the freshest evidence of the server's
+    // clock, so it is what the next trust check compares against.
+    m_impl->server_time = server_time;
+}
+
+Optional<std::int64_t> Client::GetPlayerLastActiveAt(const std::string& player_ulid) const
+{
+    const core::PlayerRecord* record = m_impl->players->Find(player_ulid);
+    if (record == nullptr) {
+        return Optional<std::int64_t>();
+    }
+    return record->last_active_at;
+}
+
+std::int64_t Client::GetServerTimeSeconds() const
+{
+    // **The last server time seen, falling back to the local UTC clock.** Before the first
+    // response there is no server time to compare against, and the local clock is the only
+    // thing available - but after it, the server's own clock is what `last_active_at` was
+    // measured with, so comparing against anything else would be comparing two clocks.
+    if (m_impl->server_time > 0) {
+        return m_impl->server_time;
+    }
+    return m_impl->clock.NowUtcSeconds();
 }
 
 namespace core {
