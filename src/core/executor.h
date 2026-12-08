@@ -232,6 +232,14 @@ private:
         // delivered on the next `Update()` rather than from inside the callback.
         bool recovery_failed = false;
 
+        // **The rejection that started the recovery, kept verbatim.**
+        //
+        // Synthesizing a fresh 401 on failure loses the real status (a 403 became a 401), the
+        // body, and any server error or trace data - so `RawBody()` came back empty and the
+        // caller could not see what the server actually said. The original completion is what
+        // the contract promises to deliver, so it is what is stored.
+        Completion rejected_completion;
+
         // Not before this time. Set on submit and on every retry.
         std::int64_t ready_at_ms = 0;
 
