@@ -83,10 +83,15 @@ bool IsSessionTrustworthy(std::int64_t last_active_at, std::int64_t now)
         return false;
     }
 
-    // A `now` before `last_active_at` means the clocks disagree - the server's time went
-    // backwards, or the record was written by a machine whose clock was ahead. Treating the
-    // token as trustworthy would be trusting a value that cannot be right, so it is not.
-    if (now < last_active_at) {
+    // **A `now` before `last_active_at` is tolerated by the doubt margin, not rejected
+    // outright** (owner, 2026-12-08). The two values come from different clocks - the server's
+    // `Date` header and the local UTC clock - so a small disagreement is normal rather than
+    // evidence of corruption. Rejecting any negative age made the check flaky on a machine
+    // whose clock was a few seconds ahead, which is most of them.
+    //
+    // A disagreement larger than the margin is still not trusted: that is not skew, that is a
+    // clock that is wrong, and trusting it would mean trusting a value that cannot be right.
+    if (now + kSessionDoubtMarginSeconds < last_active_at) {
         return false;
     }
 

@@ -44,7 +44,7 @@ Executor::Executor(const ExecutorSettings& settings)
     : m_config(settings.queue), m_config_error(settings.config_error),
       m_transport(settings.transport), m_clock(*settings.clock), m_logger(settings.logger),
       m_session_token(settings.session_token),
-      m_on_session_active(settings.on_session_active),
+      m_on_session_extended(settings.on_session_extended),
       m_rate_limiter(settings.rate_limit, *settings.clock)
 {
 }
@@ -462,13 +462,13 @@ bool Executor::Update()
         //
         // Only on success, and only for a request that carried a token - a 401 did not extend
         // anything, and a game-scoped request has no session to extend.
-        if (m_on_session_active && entry.request.requires_session &&
+        if (m_on_session_extended && entry.request.requires_session &&
             !entry.request.player_ulid.empty() && completion.status_code >= 200 &&
             completion.status_code < 300) {
             std::string date;
             std::int64_t server_time = 0;
             if (completion.headers.Get("Date", date) && TryParseRfc3339(date, server_time)) {
-                m_on_session_active(entry.request.player_ulid, server_time);
+                m_on_session_extended(entry.request.player_ulid, server_time);
             }
         }
 

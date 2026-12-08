@@ -112,8 +112,13 @@ struct ExecutorSettings {
     // that call is when the 12-hour TTL started counting. Without it the field would stay 0
     // and every check would ping.
     //
+    // **A callback, not a flag.** The name says "on session active" but it is a notification
+    // with a payload, not a boolean the executor consults - and the executor owns no session
+    // state, which is the point of D29. It knows only that *some* player's session was
+    // extended and tells whoever wired it up.
+    //
     // Empty means "no session support", same as `session_token`.
-    std::function<void(const std::string&, std::int64_t)> on_session_active;
+    std::function<void(const std::string&, std::int64_t)> on_session_extended;
 
     std::weak_ptr<Logger> logger;
 
@@ -238,7 +243,7 @@ private:
     Clock&                         m_clock;
     std::weak_ptr<Logger>          m_logger;
     std::function<std::string(const std::string&)> m_session_token;
-    std::function<void(const std::string&, std::int64_t)> m_on_session_active;
+    std::function<void(const std::string&, std::int64_t)> m_on_session_extended;
 
     std::int64_t m_last_tick_ms = 0;
     bool         m_has_ticked = false;

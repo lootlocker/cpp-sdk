@@ -501,9 +501,9 @@ void TestNonObjectSessionIsRejected()
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        writer->SetString("lootlocker_players", R"({"version":2,"players":["ULID1"]})");
+        writer->SetString("lootlocker_players", R"({"version":1,"players":["ULID1"]})");
         writer->SetString("lootlocker_player_ULID1",
-                          R"({"version":2,"player_ulid":"ULID1","session":"not-an-object"})");
+                          R"({"version":1,"player_ulid":"ULID1","session":"not-an-object"})");
     }
 
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
@@ -524,10 +524,10 @@ void TestMissingPlayerIdIsRejected()
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        writer->SetString("lootlocker_players", R"({"version":2,"players":["ULID1"]})");
+        writer->SetString("lootlocker_players", R"({"version":1,"players":["ULID1"]})");
         writer->SetString(
             "lootlocker_player_ULID1",
-            R"({"version":2,"player_ulid":"ULID1","session":{"session_token":"tok-1"}})");
+            R"({"version":1,"player_ulid":"ULID1","session":{"session_token":"tok-1"}})");
     }
 
     std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
@@ -616,21 +616,22 @@ void TestRecordCarriesVersion()
 
     std::string text;
     CHECK(writer->GetString("lootlocker_player_ULID1", text));
-    CHECK(text.find("\"version\":2") != std::string::npos);
+    CHECK(text.find("\"version\":1") != std::string::npos);
 }
 
-// A version-1 record is migrated, not rejected.
+// A record holding the old string form is still read.
 //
-// **Rejecting it would lose the whole player.** Version 1 wrote `player_created_at` as an
-// RFC3339 string; version 2 stores epoch seconds. An upgrade that skipped the record would
-// lose the cached identity and session, which is the exact failure D8 exists to prevent.
-void TestVersionOneRecordIsMigrated()
+// **Not a version migration** (owner, 2026-12-08): the SDK has no users, so there is no cache
+// in the wild and no version bump. But a developer's own machine may hold a record from before
+// `player_created_at` became epoch seconds, and losing it would be a confusing way to start
+// the day. The decoder accepts both forms; that is a courtesy, not a compatibility promise.
+void TestLegacyStringTimestampIsRead()
 {
     TempFile file("v1-migrate");
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        writer->SetString("lootlocker_players", R"({"version":2,"players":["ULID1"]})");
+        writer->SetString("lootlocker_players", R"({"version":1,"players":["ULID1"]})");
         writer->SetString(
             "lootlocker_player_ULID1",
             R"({"version":1,"player_ulid":"ULID1","session":{"session_token":"tok-1",)"
@@ -661,7 +662,7 @@ void TestUnknownVersionIsSkipped()
 
     {
         std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
-        writer->SetString("lootlocker_players", R"({"version":2,"players":["ULID1"]})");
+        writer->SetString("lootlocker_players", R"({"version":1,"players":["ULID1"]})");
         writer->SetString("lootlocker_player_ULID1", R"({"version":99,"player_ulid":"ULID1"})");
     }
 
@@ -767,7 +768,7 @@ int main()
     TestMetadataIsWrittenFirst();
     TestOneWritePerPlayer();
     TestRecordCarriesVersion();
-    TestVersionOneRecordIsMigrated();
+    TestLegacyStringTimestampIsRead();
     TestUnknownVersionIsSkipped();
     TestIdentityWithoutSession();
     TestClearSessionKeepsIdentity();
