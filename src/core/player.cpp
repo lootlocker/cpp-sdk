@@ -19,6 +19,14 @@ const std::string& Player::GetPlayerUlid() const
     return m_player_ulid;
 }
 
+Client& Player::GetClient() const
+{
+    // **No validity check here.** The precondition is documented on the declaration, and a
+    // check that returned a reference would have nothing to return on failure - the caller
+    // checks `IsValid()` first, which is the only shape that can fail cleanly.
+    return *m_client;
+}
+
 bool Player::IsValid() const
 {
     // **The token expiring is the signal, not a null check.** A handle holds a raw pointer to

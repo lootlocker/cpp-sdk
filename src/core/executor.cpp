@@ -45,6 +45,7 @@ Executor::Executor(const ExecutorSettings& settings)
       m_transport(settings.transport), m_clock(*settings.clock), m_logger(settings.logger),
       m_session_token(settings.session_token),
       m_on_session_extended(settings.on_session_extended),
+      m_on_session_rejected(settings.on_session_rejected),
       m_rate_limiter(settings.rate_limit, *settings.clock)
 {
 }
@@ -322,6 +323,75 @@ void Executor::FinishOrRetry(RequestId id, Completion completion, std::int64_t n
     // failure, not a success - so leaving it empty on failure defeats the purpose.
     completion.error.request_id = id.ToString();
 
+    // --- Recover a rejected session ---------------------------------------------------
+    //
+    // **A 401/403 on an authenticated request is not delivered; it is recovered from** (T18).
+    // The token was rejected, so the request is held, the session is recovered, and the same
+    // request is retried with the same `RequestId` - which is what makes a server log show
+    // one id across the recovery rather than two unrelated ones.
+    //
+    // **Once per request.** A second 401 after a successful recovery falls through to the
+    // normal path and is delivered: the token was fresh and still rejected, so the problem is
+    // not the token, and retrying again would loop.
+    //
+    // **Only for a request that carried a token.** A game-scoped request has no session to
+    // recover, and a 403 on one is a real permission failure rather than an expired token.
+    //
+    // 403 is included because the backend's `PlayerAuth` returns 403 for both a missing and
+    // an expired token - it does not use 401 - so treating only 401 as recoverable would miss
+    // every expired session.
+    const bool session_rejected = (completion.status_code == 401 || completion.status_code == 403);
+    if (session_rejected && m_on_session_rejected && entry.request.requires_session &&
+        !entry.request.player_ulid.empty() && !entry.recovery_attempted) {
+        entry.recovery_attempted = true;
+        entry.in_flight          = false;
+        entry.transfer           = 0;
+
+        // Held, not promoted: `awaiting_recovery` keeps phase 3 from sending it again before
+        // the recovery has finished.
+        entry.awaiting_recovery = true;
+
+        // **The rejection is kept, not discarded.** If recovery fails, this is what the
+        // caller gets - with its real status, body and trace data rather than a synthesized
+        // 401.
+        entry.rejected_completion = completion;
+
+        const RequestId   id_for_callback = id;
+        const std::string player_ulid     = entry.request.player_ulid;
+
+        // **The callback may fire synchronously or later.** A recovery that can answer
+        // without a round trip may call back immediately; one that has to authenticate calls
+        // back from a later `Update()`. Both are handled by looking the entry up again rather
+        // than holding a reference, because it may have been erased by a cancellation.
+        const bool started = m_on_session_rejected(
+            player_ulid, [this, id_for_callback](bool recovered) {
+                const auto held = m_entries.find(id_for_callback);
+                if (held == m_entries.end()) {
+                    return;
+                }
+                Entry& waiting = held->second;
+                waiting.awaiting_recovery = false;
+
+                if (recovered) {
+                    // Ready now, so phase 3 promotes it on the next `Update()`.
+                    waiting.ready_at_ms = 0;
+                } else {
+                    // Recovery failed, so the original rejection is what the caller gets.
+                    // Flagged rather than delivered here, because this may be running inside
+                    // the executor's own poll loop and delivering would re-enter it.
+                    waiting.recovery_failed = true;
+                }
+            });
+
+        if (started) {
+            return;
+        }
+
+        // Nothing to recover with. Fall through and deliver the original rejection rather
+        // than holding a request that will never be retried.
+        entry.awaiting_recovery = false;
+    }
+
     // --- Retry or deliver -------------------------------------------------------------
 
     const bool retryable = IsRetryableStatus(completion.status_code);
@@ -505,7 +575,8 @@ bool Executor::Update()
         std::vector<RequestId>     ready;
         for (const auto& pair : m_entries) {
             const Entry& entry = pair.second;
-            if (!entry.in_flight && entry.ready_at_ms <= now) {
+            if (!entry.in_flight && !entry.awaiting_recovery && !entry.recovery_failed &&
+                entry.ready_at_ms <= now) {
                 ready.push_back(entry.id);
             }
         }
@@ -597,6 +668,36 @@ bool Executor::Update()
     // Last, so every handler sees a queue that has already been advanced. A handler that
     // submits a request gets it started on the next `Update()`, not recursively inside
     // this one.
+
+    // A recovery that failed leaves the original rejection to be delivered. Collected here
+    // rather than delivered from the recovery callback, because that callback may run inside
+    // phase 1's poll loop and delivering there would re-enter the executor.
+    {
+        std::vector<RequestId> failed;
+        for (const auto& pair : m_entries) {
+            if (pair.second.recovery_failed) {
+                failed.push_back(pair.first);
+            }
+        }
+
+        for (const RequestId id : failed) {
+            const auto it = m_entries.find(id);
+            if (it == m_entries.end()) {
+                continue;
+            }
+            Entry& entry = it->second;
+
+            // **The original rejection, delivered verbatim.** Not a synthesized 401: the real
+            // status, body and trace data are what the caller was promised, and a 403 that
+            // became a 401 with an empty body would be a lie about what the server said.
+            Completion completion = std::move(entry.rejected_completion);
+            completion.attempts   = entry.attempts;
+
+            handlers.push_back(std::move(entry.on_done));
+            completions.push_back(std::move(completion));
+            m_entries.erase(it);
+        }
+    }
 
     Deliver(handlers, completions);
 
