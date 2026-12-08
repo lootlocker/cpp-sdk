@@ -415,36 +415,147 @@ void TestForbiddenOnAuthenticatedRequestIsRecovered()
     CHECK(f.Sent(2)->url.find("/game/v2/session/guest") != std::string::npos);
 }
 
-// **A failed recovery delivers the original rejection** rather than holding the request for
-// ever.
-void TestFailedRecoveryDeliversTheRejection()
+// **A failed recovery delivers the original rejection verbatim**, not a synthesized 401.
+//
+// The status, the body and the trace data are what the caller was promised. A 403 that became
+// a 401 with an empty body would be a lie about what the server said, and `RawBody()` is the
+// one thing a caller uses to diagnose a failure the SDK did not model.
+void TestFailedRecoveryDeliversTheOriginalRejection()
 {
     Fixture f(MakeConfig(), "recfail");
+
+    // **Recovery is enabled explicitly**, because this test never authenticates - it is the
+    // restore-only flow, which is exactly the case the hook has to be installed for.
+    lootlocker::auth::EnableSessionRecovery(*f.client);
+
+    // A real restart flow, so the record has a guest identifier to recover with.
     EstablishSession(f);
+    lootlocker::Optional<Player> player = f.client->RestoreSession("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    CHECK(player.has_value());
+    if (!player.has_value()) {
+        return;
+    }
 
     bool called = false;
-    ErrorCode code = ErrorCode::None;
+    int  status = 0;
+    std::string body;
     lootlocker::core::Send<ProbeDef>(*f.client, ProbeDef::Request(),
                                      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
                                      [&](Result<ProbeDef::Response> r) {
                                          called = true;
-                                         code   = r.Error().code;
+                                         status = r.Error().status_code;
+                                         body   = r.RawBody();
                                      });
+    f.client->Update();
+
+    // **403, not 401**, so a synthesized 401 would be caught.
+    f.Complete(1, 403, R"({"message":"Authentication failed","trace_id":"abc123"})");
+    f.client->Update();
+    f.client->Update();
+
+    // The recovery itself fails.
+    f.Complete(2, 400, R"({"message":"bad identifier"})");
+    f.client->Update();
+    f.client->Update();
+
+    CHECK(called);
+    CHECK(status == 403);
+    CHECK(body.find("abc123") != std::string::npos);
+}
+
+// **A failed recovery does not re-send the original request.** The entry is excluded from
+// promotion, so phase 4 is the only path that handles it - otherwise the request would go out
+// a second time and its side effects would repeat.
+void TestFailedRecoveryDoesNotResend()
+{
+    Fixture f(MakeConfig(), "noresend");
+    lootlocker::auth::EnableSessionRecovery(*f.client);
+
+    // **A real restart flow**, not a hand-built session: authenticate, then restore. That is
+    // what gives the record a guest identifier, which is what recovery re-authenticates with.
+    // A `SetSession` alone leaves the identifier empty, so recovery has nothing to use and
+    // never starts - which is how this test first failed.
+    EstablishSession(f);
+    lootlocker::Optional<Player> player = f.client->RestoreSession("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    CHECK(player.has_value());
+    if (!player.has_value()) {
+        return;
+    }
+
+    lootlocker::core::Send<ProbeDef>(*f.client, ProbeDef::Request(),
+                                     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                                     [](Result<ProbeDef::Response>) {});
     f.client->Update();
 
     f.Complete(1, 401, R"({"message":"expired"})");
     f.client->Update();
     f.client->Update();
 
-    // The recovery itself fails. The callback flags the entry, and the rejection is delivered
-    // on the next `Update()` - phase 4 has already run by the time the recovery's own
-    // completion is delivered.
+    // The recovery itself fails.
     f.Complete(2, 400, R"({"message":"bad identifier"})");
     f.client->Update();
     f.client->Update();
 
+    // Exactly three requests: the session start, the probe, and the failed recovery. No
+    // fourth - the probe is not re-sent.
+    CHECK(f.SentCount() == 3);
+}
+
+// **`{"success": false}` is a failure**, so the local session is not cleared for an end the
+// server did not confirm.
+void TestEndSessionWithFalseSuccessKeepsTheSession()
+{
+    Fixture f(MakeConfig(), "falsesuccess");
+    EstablishSession(f);
+
+    lootlocker::Optional<Player> player = f.client->RestoreSession("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    CHECK(player.has_value());
+    if (!player.has_value()) {
+        return;
+    }
+
+    bool called = false;
+    lootlocker::auth::EndSession(*player, [&](Result<Empty> r) {
+        called = true;
+        CHECK(!r.Ok());
+    });
+    f.client->Update();
+
+    f.Complete(1, 200, R"({"success":false})");
+    f.client->Update();
+
     CHECK(called);
-    CHECK(code == ErrorCode::NoSession);
+    CHECK(f.client->HasSession());
+}
+
+// **A restored session recovers too.** After a restart the game restores and makes a request
+// without ever starting a fresh session, so the hook has to be installable independently.
+void TestRestoredSessionRecovers()
+{
+    Fixture f(MakeConfig(), "restored");
+    lootlocker::auth::EnableSessionRecovery(*f.client);
+
+    EstablishSession(f);
+    lootlocker::Optional<Player> player = f.client->RestoreSession("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    CHECK(player.has_value());
+    if (!player.has_value()) {
+        return;
+    }
+
+    bool called = false;
+    lootlocker::core::Send<ProbeDef>(*f.client, ProbeDef::Request(),
+                                     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                                     [&](Result<ProbeDef::Response> r) { called = r.Ok(); });
+    f.client->Update();
+
+    f.Complete(1, 401, R"({"message":"expired"})");
+    f.client->Update();
+    f.client->Update();
+
+    // Recovery ran: a guest re-authentication was sent.
+    CHECK(!called);
+    CHECK(f.SentCount() == 3);
+    CHECK(f.Sent(2)->url.find("/game/v2/session/guest") != std::string::npos);
 }
 
 } // namespace
@@ -458,6 +569,9 @@ int main()
     TestGuestRecoveryUsesThePersistedIdentifier();
     TestGameScopedRequestIsNotRecovered();
     TestForbiddenOnAuthenticatedRequestIsRecovered();
-    TestFailedRecoveryDeliversTheRejection();
+    TestFailedRecoveryDeliversTheOriginalRejection();
+    TestFailedRecoveryDoesNotResend();
+    TestEndSessionWithFalseSuccessKeepsTheSession();
+    TestRestoredSessionRecovers();
     return testing::Report();
 }

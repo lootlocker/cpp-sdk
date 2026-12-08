@@ -351,6 +351,11 @@ void Executor::FinishOrRetry(RequestId id, Completion completion, std::int64_t n
         // the recovery has finished.
         entry.awaiting_recovery = true;
 
+        // **The rejection is kept, not discarded.** If recovery fails, this is what the
+        // caller gets - with its real status, body and trace data rather than a synthesized
+        // 401.
+        entry.rejected_completion = completion;
+
         const RequestId   id_for_callback = id;
         const std::string player_ulid     = entry.request.player_ulid;
 
@@ -570,7 +575,8 @@ bool Executor::Update()
         std::vector<RequestId>     ready;
         for (const auto& pair : m_entries) {
             const Entry& entry = pair.second;
-            if (!entry.in_flight && !entry.awaiting_recovery && entry.ready_at_ms <= now) {
+            if (!entry.in_flight && !entry.awaiting_recovery && !entry.recovery_failed &&
+                entry.ready_at_ms <= now) {
                 ready.push_back(entry.id);
             }
         }
@@ -681,13 +687,11 @@ bool Executor::Update()
             }
             Entry& entry = it->second;
 
-            Completion completion;
-            completion.status_code = 401;
-            completion.attempts    = entry.attempts;
-            completion.error = MakeError(ErrorCode::NoSession,
-                                         "the session was rejected and could not be recovered",
-                                         401);
-            completion.error.request_id = id.ToString();
+            // **The original rejection, delivered verbatim.** Not a synthesized 401: the real
+            // status, body and trace data are what the caller was promised, and a 403 that
+            // became a 401 with an empty body would be a lie about what the server said.
+            Completion completion = std::move(entry.rejected_completion);
+            completion.attempts   = entry.attempts;
 
             handlers.push_back(std::move(entry.on_done));
             completions.push_back(std::move(completion));

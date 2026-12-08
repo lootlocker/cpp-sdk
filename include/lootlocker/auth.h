@@ -105,6 +105,23 @@ RequestId StartGuestSession(Client& ll, SessionCallback on_done);
 RequestId StartGuestSession(Client& ll, const GuestSessionInputs& inputs,
                             SessionCallback on_done);
 
+// Enables automatic session recovery for this client (T18).
+//
+// **Call it once at startup if you restore sessions without authenticating first.** Recovery
+// needs to know how to re-authenticate, which is this module's knowledge - and `core` must not
+// depend on `auth` (D17), so the client cannot install it itself. Every auth entry point
+// (`StartGuestSession`, and the white-label and Steam calls as they land) installs it, so a
+// game that authenticates needs nothing.
+//
+// **The restore-only flow does need it.** After a restart the common path is
+// `LoadPlayerStorage()` then `RestoreSession()` then a player-scoped request - no fresh
+// authentication, so nothing would have installed the hook and the first 401 would be
+// delivered instead of recovered. That is exactly the case the feature exists for, so it is
+// worth the one call.
+//
+// Idempotent and cheap: it assigns one `std::function`.
+void EnableSessionRecovery(Client& ll);
+
 // DELETE /game/v1/session
 //
 // Ends the player's session server-side and clears it locally, so a handle that outlives the

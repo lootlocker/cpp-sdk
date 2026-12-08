@@ -251,6 +251,18 @@ Result<Empty> from_json(const JsonValue& j, EndSessionDef::Response& out)
     }
 
     out.success = success;
+
+    // **`success: false` is a failure, not a success with a flag.** The backend sends this
+    // body on a successful HTTP call, so decoding it as `Ok` and letting the caller clear the
+    // local session would clear a session the server did not confirm ending. The flag is the
+    // answer; the status code is not.
+    if (!success) {
+        Error refused;
+        refused.code    = ErrorCode::Http;
+        refused.message = "the server did not confirm the session ended";
+        return Result<Empty>::Fail(std::move(refused));
+    }
+
     return Result<Empty>::Ok(Empty());
 }
 
@@ -267,6 +279,12 @@ namespace {
 // identifier - which is the only option on every MVP auth path, because guest and white-label
 // both return a plain `PostSessionResponse` with no refresh token. That works because guest
 // continuity already depends on the identifier surviving a restart.
+//
+// **Installed from `Client::RestoreSession` as well as from a session start.** A restored
+// session is the common case after a restart: the game calls `RestoreSession()` and then makes
+// a player-scoped request, never starting a fresh guest session. Installing only on a session
+// start left that path with no hook, so the first 401 was delivered instead of recovered -
+// which is exactly the case the feature exists for.
 void InstallSessionRecovery(Client& ll)
 {
     ll.SetSessionRecoveryHook(
@@ -306,6 +324,11 @@ void InstallSessionRecovery(Client& ll)
 }
 
 } // namespace
+
+void EnableSessionRecovery(Client& ll)
+{
+    InstallSessionRecovery(ll);
+}
 
 RequestId StartGuestSession(Client& ll, SessionCallback on_done)
 {
@@ -373,6 +396,16 @@ RequestId EndSession(Player& player, EndSessionCallback on_done)
     // **A handle whose client is gone cannot end anything.** Checked rather than
     // dereferenced, because `Player` holds a raw pointer and a dead client is the one case
     // that would be a crash rather than an error.
+    //
+    // **This is the one place a callback fires inline, and it cannot be otherwise.** D5 says
+    // callbacks fire from `Client::Update()`, but `IsValid()` is false precisely because the
+    // client - and with it the executor - has been destroyed. There is no queue left to
+    // deliver through, so delivering inline is the only way to tell the caller anything at
+    // all. The alternative would be to dereference freed memory to reach an executor that no
+    // longer exists.
+    //
+    // A caller that cares should check `IsValid()` before calling, which is what the method
+    // is for; this is the backstop for one that did not.
     if (!player.IsValid()) {
         Error error;
         error.code    = ErrorCode::Cancelled;
