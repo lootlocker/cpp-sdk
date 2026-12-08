@@ -134,7 +134,10 @@ public:
     // **It loads the metadata list only, not every player's record.** A hardware owner who
     // has had ten friends over would otherwise load eleven players, several of whom may be
     // playing on other hardware at that moment. `RestoreSession(ulid)` loads one.
-    void Restore();
+    //
+    // **Named for what it does, not for the metaphor.** `Restore` alone was vague enough to
+    // be unhelpful: it does not restore a session, it reads the index of what is on disk.
+    void LoadPlayerStorage();
 
     // The ULIDs this client knows about, in the order they were first saved.
     //
@@ -209,10 +212,26 @@ public:
     // there is nothing better to use.
     std::int64_t GetServerTimeSeconds() const;
 
+    // Whether this client is still alive.
+    //
+    // **For `Player::IsValid()`.** A handle holds a raw pointer to the client, so a handle
+    // that outlived its client would dereference freed memory. The handle holds a `weak_ptr`
+    // to a liveness token this client owns, so it can answer "is this still safe" without
+    // touching the client at all - and without making the client shared-owned, which D20
+    // rules out.
+    bool IsAlive() const;
+
 private:
+    // The liveness token a `Player` holds weakly. Private, because an adopter has no reason
+    // to see it and `IsValid()` is the question they actually want to ask.
+    std::weak_ptr<bool> GetLivenessToken() const;
+
     // The correct form: the function is declared in `core` above, so the friend
     // declaration names it qualified rather than declaring a new one in this scope.
     friend core::Executor& core::GetExecutor(Client& client);
+
+    // A `Player` is constructed by the client and needs its liveness token.
+    friend class Player;
 
     struct Impl;
     std::unique_ptr<Impl> m_impl;

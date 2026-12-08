@@ -8,6 +8,7 @@
 #include <lootlocker/client.h>
 #include <lootlocker/config.h>
 #include <lootlocker/fake_http_transport.h>
+#include <lootlocker/player.h>
 #include <lootlocker/result.h>
 #include <lootlocker/session.h>
 #include <lootlocker/state_writer.h>
@@ -119,14 +120,28 @@ void TestNeverActiveIsNotTrusted()
     CHECK(!IsSessionTrustworthy(-1, now));
 }
 
-// A `now` before `last_active_at` means the clocks disagree, so the token is not trusted.
+// A small clock disagreement is tolerated, because the two values come from different clocks.
 //
-// **This is the direction that matters.** A machine whose clock is behind would otherwise
-// compute a negative age, which is less than the window, and trust a token that may be dead.
-void TestClockDisagreementIsNotTrusted()
+// **The server's `Date` header and the local UTC clock will not agree exactly**, and rejecting
+// any negative age made the check flaky on a machine whose clock was a few seconds ahead -
+// which is most of them. The doubt margin is the tolerance.
+void TestSmallClockSkewIsTolerated()
 {
     const std::int64_t last_active_at = 1764849600;
-    CHECK(!IsSessionTrustworthy(last_active_at, last_active_at - 1));
+
+    // The local clock is a few seconds ahead of the server's.
+    CHECK(IsSessionTrustworthy(last_active_at, last_active_at + 5));
+    CHECK(IsSessionTrustworthy(last_active_at, last_active_at + 60));
+
+    // Inside the margin, still tolerated.
+    CHECK(IsSessionTrustworthy(last_active_at, last_active_at - (kSessionDoubtMarginSeconds - 1)));
+}
+
+// A disagreement larger than the margin is not skew, it is a clock that is wrong.
+void TestLargeClockDisagreementIsNotTrusted()
+{
+    const std::int64_t last_active_at = 1764849600;
+    CHECK(!IsSessionTrustworthy(last_active_at, last_active_at - kSessionDoubtMarginSeconds - 1));
     CHECK(!IsSessionTrustworthy(last_active_at, last_active_at - kSessionTtlSeconds));
 }
 
@@ -226,6 +241,45 @@ void TestStaleTokenIsNotTrusted()
     CHECK(!lootlocker::core::IsSessionTrustworthy(now - 4 * 60 * 60, now));
 }
 
+// A handle outliving its client reports invalid rather than dereferencing freed memory.
+//
+// **This is the answer to "can we tell if the client is gone".** Not without shared ownership,
+// which D20 rules out - but the handle holds a `weak_ptr` to a liveness token the client owns,
+// so it can answer without touching the client at all.
+void TestHandleOutlivingItsClientIsInvalid()
+{
+    TempFile file("liveness");
+
+    std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+
+    Config config = MakeConfig();
+    config.state_writer = writer;
+
+    lootlocker::Optional<lootlocker::Player> handle;
+
+    {
+        Client client(config);
+
+        Session session;
+        session.session_token = "tok-1";
+        session.player_ulid   = "ULID1";
+        client.SetSession(session);
+
+        handle = client.RestoreSession("ULID1");
+        CHECK(handle.has_value());
+        if (handle.has_value()) {
+            CHECK(handle->IsValid());
+        }
+    }
+
+    // The client is gone. The handle must not touch it.
+    CHECK(handle.has_value());
+    if (handle.has_value()) {
+        CHECK(!handle->IsValid());
+        CHECK(!handle->GetSession().has_value());
+    }
+}
+
 } // namespace
 
 int main()
@@ -237,11 +291,13 @@ int main()
     TestTokenAtTheBoundaryIsNotTrusted();
     TestTokenPastTheWindowIsNotTrusted();
     TestNeverActiveIsNotTrusted();
-    TestClockDisagreementIsNotTrusted();
+    TestSmallClockSkewIsTolerated();
+    TestLargeClockDisagreementIsNotTrusted();
     TestComparisonIsOnUtcValues();
     TestOutOfRangeOffsetIsRejected();
     TestImpossibleDateIsRejected();
     TestFreshTokenSkipsThePing();
     TestStaleTokenIsNotTrusted();
+    TestHandleOutlivingItsClientIsInvalid();
     return testing::Report();
 }

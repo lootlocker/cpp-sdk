@@ -49,11 +49,15 @@ const std::string kMetadataKey = PrefixedKey(kMetadataKeyName);
 // at; the flat-key layout had nowhere to record one, which is why the legacy key had to be
 // deleted and hoped about.
 //
-// **Version 2: `player_created_at` is epoch seconds, not an RFC3339 string.** Version 1 wrote
-// the string straight through. A version-1 record is migrated on read rather than rejected,
-// because rejecting it would make an upgrade skip the whole player record and lose the cached
-// identity and session - the exact failure D8 exists to prevent.
-constexpr int kFormatVersion = 2;
+// **Still 1, deliberately** (owner, 2026-12-08). `player_created_at` changed from an RFC3339
+// string to epoch seconds, which would normally be a version bump - but the SDK has no users
+// and is in internal development only, so there is no cache in the wild to migrate. Bumping
+// would mean writing a migration path for a format nobody has ever written.
+//
+// The decoder still accepts a string, because a developer's own machine may hold a record
+// from before the change and losing it would be a confusing way to start the day. That is a
+// courtesy, not a compatibility promise: when the SDK ships, this becomes a real version.
+constexpr int kFormatVersion = 1;
 
 // One key per player, holding that player's record as a JSON document.
 //
@@ -122,16 +126,7 @@ bool FromJson(const JsonValue& j, PlayerRecord& out)
     }
 
     const JsonValue version = j["version"];
-    if (!version.IsInteger()) {
-        return false;
-    }
-
-    // **Version 1 is migrated, not rejected.** It wrote `player_created_at` as an RFC3339
-    // string; version 2 stores epoch seconds. Rejecting a version-1 record would make an
-    // upgrade skip the whole player and lose the cached identity and session, which is the
-    // exact failure D8 exists to prevent.
-    const std::int64_t record_version = version.AsInt64();
-    if (record_version != 1 && record_version != kFormatVersion) {
+    if (!version.IsInteger() || version.AsInt64() != kFormatVersion) {
         return false;
     }
 
@@ -182,10 +177,11 @@ bool FromJson(const JsonValue& j, PlayerRecord& out)
             return false;
         }
 
-        // **A number in version 2, an RFC3339 string in version 1.** This is the record
-        // decoder, not the wire decoder: the record is the SDK's own format and stores epoch
-        // seconds directly. Version 1 wrote the wire string straight through, so it is parsed
-        // here rather than rejected - a rejected record loses the whole player.
+        // **A number, but a string is still accepted.** This is the record decoder, not the
+        // wire decoder: the record is the SDK's own format and stores epoch seconds directly.
+        // A record written before the change holds the wire string, and a developer's own
+        // machine may still have one - losing it would be a confusing way to start the day.
+        // That is a courtesy, not a compatibility promise: the SDK has no users yet.
         //
         // Optional, because a record written before this field existed has none. A present
         // value of the wrong type is a corrupt record rather than an absent one, so it fails.
@@ -194,7 +190,7 @@ bool FromJson(const JsonValue& j, PlayerRecord& out)
             created_at.GetKind() != JsonValue::Kind::Null) {
             if (created_at.IsInteger()) {
                 s.player_created_at = created_at.AsInt64();
-            } else if (record_version == 1 && created_at.GetKind() == JsonValue::Kind::String) {
+            } else if (created_at.GetKind() == JsonValue::Kind::String) {
                 std::int64_t migrated = 0;
                 if (!TryParseRfc3339(created_at.AsString(), migrated)) {
                     return false;

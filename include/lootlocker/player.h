@@ -24,6 +24,7 @@
 #include <lootlocker/session.h>
 
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace lootlocker {
@@ -38,8 +39,18 @@ public:
     Player(Player&&) noexcept        = default;
     Player& operator=(Player&&) noexcept = default;
 
-    Client&            GetClient() const;
     const std::string& GetPlayerUlid() const;
+
+    // Whether the client this handle was made from is still alive.
+    //
+    // **A handle can outlive its client**, because `Client` is movable and the handle holds a
+    // pointer. Every method that touches the client checks this first and fails cleanly rather
+    // than dereferencing a dead object - see `IsValid()` on the methods below.
+    //
+    // This is the honest answer to "can we tell if the client is gone": not without shared
+    // ownership, which D20 rules out. What we can do is make the check explicit and cheap, so
+    // a caller who cares can ask before using the handle.
+    bool IsValid() const;
 
     // `Optional`, because a handle can outlive its session and a restored-but-not-
     // authenticated player has none. A bare reference would make both states
@@ -90,8 +101,13 @@ private:
 
     Player(Client& client, std::string player_ulid);
 
-    Client*     m_client = nullptr;
-    std::string m_player_ulid;
+    Client*             m_client = nullptr;
+    std::string         m_player_ulid;
+
+    // **A `weak_ptr` to the client's liveness token, not a `shared_ptr` to the client.** It
+    // expires when the client is destroyed, so `IsValid()` can answer without touching the
+    // client - which is the whole point, because touching a destroyed client is the bug.
+    std::weak_ptr<bool> m_client_alive;
 };
 
 } // namespace lootlocker

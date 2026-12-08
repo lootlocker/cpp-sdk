@@ -54,6 +54,16 @@ struct Client::Impl {
     // machine whose clock is wrong would get the answer wrong in the direction that matters.
     std::int64_t server_time = 0;
 
+    // Whether this client is still alive, for `Player::IsValid()`.
+    //
+    // **A `shared_ptr` the client owns and a `weak_ptr` the handle holds.** A handle holds a
+    // raw pointer to the client, so a handle that outlived its client would dereference freed
+    // memory. Making the *client* shared-owned would fix that and break D20's "one owner, no
+    // copies" - but sharing a one-byte liveness token is not sharing the client. When the
+    // client is destroyed the `shared_ptr` dies, the handle's `weak_ptr` expires, and
+    // `IsValid()` answers false without touching the client at all.
+    std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+
     // The writer to use, constructing the default on first call.
     std::shared_ptr<IStateWriter> ResolveStateWriter() const
     {
@@ -154,7 +164,7 @@ Client::Client(const Config& config) : m_impl(new Impl())
     // The store is constructed with a resolver, not the writer itself, so it follows the
     // client's writer rather than a snapshot of it: `SetStateWriter()` may replace it, and
     // the default is only constructed on first use. It reads nothing until
-    // `RestoreSession()` is called - same reasoning (D9).
+    // `LoadPlayerStorage()` is called - same reasoning (D9).
     Impl* impl = m_impl.get();
     m_impl->players.reset(new core::PlayerStore([impl]() -> std::shared_ptr<IStateWriter> { return impl->ResolveStateWriter(); }));
 
@@ -188,7 +198,7 @@ Client::Client(const Config& config) : m_impl(new Impl())
     // **Every successful authenticated call refreshes `last_active_at`**, because the backend
     // extends the session on each one. This is what makes the trust window work rather than
     // being a value that is written once and never updated.
-    settings.on_session_active = [impl](const std::string& player_ulid, std::int64_t server_time) {
+    settings.on_session_extended = [impl](const std::string& player_ulid, std::int64_t server_time) {
         const core::PlayerRecord* existing = impl->players->Find(player_ulid);
         if (existing == nullptr) {
             return;
@@ -342,9 +352,17 @@ Optional<std::string> Client::GetLastActivePlayer() const
     return m_impl->players->ActivePlayer();
 }
 
-Optional<Player> Client::RestoreSession(const std::string& player_ulid){    // **Loads one record, not every record.** `Restore()` reads the metadata list; this reads
-    // the one player the caller named. A hardware owner who has had ten friends over would
-    // otherwise load eleven players, several of whom may be playing on other hardware.
+void Client::LoadPlayerStorage()
+{
+    m_impl->players->Restore();
+}
+
+Optional<Player> Client::RestoreSession(const std::string& player_ulid)
+{
+    // **Loads one record, not every record.** `LoadPlayerStorage()` reads the metadata list;
+    // this reads the one player the caller named. A hardware owner who has had ten friends
+    // over would otherwise load eleven players, several of whom may be playing on other
+    // hardware.
     m_impl->players->Restore();
 
     if (m_impl->players->Find(player_ulid) == nullptr) {
@@ -352,6 +370,16 @@ Optional<Player> Client::RestoreSession(const std::string& player_ulid){    // *
     }
 
     return Optional<Player>(Player(*this, player_ulid));
+}
+
+bool Client::IsAlive() const
+{
+    return m_impl->alive != nullptr;
+}
+
+std::weak_ptr<bool> Client::GetLivenessToken() const
+{
+    return m_impl->alive;
 }
 
 Optional<Session> Client::GetCachedSession(const std::string& player_ulid) const
