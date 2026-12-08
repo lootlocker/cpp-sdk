@@ -241,6 +241,71 @@ void TestStaleTokenIsNotTrusted()
     CHECK(!lootlocker::core::IsSessionTrustworthy(now - 4 * 60 * 60, now));
 }
 
+// **The ping goes to `/game/ping`, and it carries the session token.**
+//
+// Both halves of this were wrong at once and neither was caught, because no test ever looked
+// at the request the slow path actually sends. The path was `/game/v2/ping`, which does not
+// exist in the backend - `gameRoutes := app.Group("/game")` plus `parent.Get("/ping", ...)`
+// is the whole route - so every check would have 404'd. And the token is not optional:
+// `filters.PlayerAuth` runs before the ping handler and rejects a tokenless request with 403,
+// so a ping without it could never have answered the question it was asked.
+//
+// Asserting on the wire rather than on `PingDef::kPath` is deliberate: a test that reads the
+// constant agrees with the constant, including when the constant is wrong.
+void TestPingSendsTheTokenToTheUnversionedPath()
+{
+    TempFile file("ping-path");
+
+    std::shared_ptr<FileStateWriter> writer = std::make_shared<FileStateWriter>(file.path);
+    std::shared_ptr<FakeHttpTransport> transport = std::make_shared<FakeHttpTransport>();
+
+    Config config = MakeConfig();
+    config.state_writer = writer;
+    config.transport    = transport;
+
+    Client client(config);
+
+    Session session;
+    session.session_token = "tok-1";
+    session.player_ulid   = "ULID1";
+    client.SetSession(session);
+
+    // Never marked active, so the fast path cannot answer and the ping is sent.
+    bool called = false;
+    lootlocker::core::CheckSession(client, "ULID1", [&](lootlocker::Result<lootlocker::Empty> r) {
+        called = true;
+        CHECK(r.Ok());
+    });
+    client.Update();
+
+    CHECK(!called);
+    CHECK(transport->Order().size() == 1);
+    if (transport->Order().size() != 1) {
+        return;
+    }
+
+    const lootlocker::IHttpTransport::Request* request =
+        transport->FindRequest(transport->Order().front());
+    CHECK(request != nullptr);
+    if (request == nullptr) {
+        return;
+    }
+
+    CHECK(request->method == "GET");
+    CHECK(request->url.find("/game/ping") != std::string::npos);
+    CHECK(request->url.find("/game/v2/ping") == std::string::npos);
+
+    // The token is what is being checked, so it has to be on the request.
+    std::string token;
+    CHECK(request->headers.Get("x-session-token", token));
+    CHECK(token == "tok-1");
+
+    // Finish it so the callback fires and the test leaves nothing in flight.
+    transport->Complete(transport->Order().front(), 200, "{\"date\":\"2026-12-08T12:00:00Z\"}");
+    client.Update();
+    CHECK(called);
+}
+
 // A handle outliving its client reports invalid rather than dereferencing freed memory.
 //
 // **This is the answer to "can we tell if the client is gone".** Not without shared ownership,
@@ -298,6 +363,7 @@ int main()
     TestImpossibleDateIsRejected();
     TestFreshTokenSkipsThePing();
     TestStaleTokenIsNotTrusted();
+    TestPingSendsTheTokenToTheUnversionedPath();
     TestHandleOutlivingItsClientIsInvalid();
     return testing::Report();
 }

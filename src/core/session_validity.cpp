@@ -16,20 +16,31 @@ namespace core {
 
 namespace {
 
-// GET /game/v2/ping
+// GET /game/ping
+//
+// **The path is `/game/ping`, not `/game/v2/ping`.** `gameRoutes := app.Group("/game")` in
+// `api/api.go` and `parent.Get("/ping", gamePing())` in `api/gameroutes/game.go` are the
+// whole of it - there is no version segment, and `/game/v2/ping` does not exist. An earlier
+// version of this file used the v2 path and would have 404'd on every check.
 //
 // **The response carries the server's time in the body**, not only in the `Date` header:
-// `gamePing` in `api/gameroutes/game.go` returns `{"date": "<RFC3339>"}`. The body is what
-// the SDK reads, because a header can be stripped by a proxy and the body cannot.
+// `gamePing` returns `{"date": "<RFC3339>"}`. The body is what the SDK reads, because a
+// header can be stripped by a proxy and the body cannot.
 //
 // **It sends the session token, and that is the whole point.** An earlier version opted out
 // with `kRequiresSession = false`, which made the ping anonymous - and an anonymous 200
 // cannot tell you whether a token is alive. The check would have reported "alive" for a
 // revoked token without ever testing it. The token is what is being checked, so it has to be
 // on the request.
+//
+// **The backend enforces that too.** `gameRoutes.Use(filters.PlayerAuth(...))` runs before
+// `gameroutes.GameRouter(gameRoutes)`, and `/game/ping` is not in `authWhitelist`, so a
+// tokenless request is rejected with 403 before the handler is reached. This is a
+// session-validity probe, not an unauthenticated health check - `auth::Ping` over
+// `POST /game/info/v1` is the health check, and it is a different call.
 struct PingDef {
     static constexpr const char* kMethod = "GET";
-    static constexpr const char* kPath   = "/game/v2/ping";
+    static constexpr const char* kPath   = "/game/ping";
 
     // A ping response carries a required field, so an empty body is a malformed response
     // rather than a success. Without this a 200 with no body would become an all-default
