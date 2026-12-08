@@ -64,6 +64,25 @@ struct Client::Impl {
     // `IsValid()` answers false without touching the client at all.
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
 
+    // The client this impl belongs to.
+    //
+    // **Needed because recovery re-enters the public API.** `auth::StartGuestSession` takes a
+    // `Client&`, and the recovery hook is a lambda that only has the impl - so without this
+    // there is no way to name the client from inside it. A back-pointer is safe here because
+    // the impl is owned by the client and cannot outlive it.
+    Client* owner = nullptr;
+
+    // How to recover a rejected session, installed by the auth module.
+    //
+    // **A seam, not a hardcoded call.** `core` must not depend on `auth` (D17): a core-only
+    // adopter would then link the auth module, and the module boundary would be a fiction.
+    // So the client holds a hook and `auth` installs it - the same shape as the transport and
+    // state-writer seams, for the same reason.
+    //
+    // Empty means "no recovery is possible", which is the honest answer for a client that has
+    // never authenticated: there is no session to recover.
+    std::function<bool(const std::string&, std::function<void(bool)>)> recovery_hook;
+
     // The writer to use, constructing the default on first call.
     std::shared_ptr<IStateWriter> ResolveStateWriter() const
     {
@@ -125,6 +144,7 @@ std::weak_ptr<Logger> ResolveLogger(const Config& config, std::shared_ptr<Logger
 Client::Client(const Config& config) : m_impl(new Impl())
 {
     m_impl->config = config;
+    m_impl->owner  = this;
     m_impl->config_error = ValidateConfig(config);
     m_impl->instance_identifier = MakeInstanceIdentifier();
 
@@ -210,6 +230,27 @@ Client::Client(const Config& config) : m_impl(new Impl())
         // The response that carried this timestamp is also the freshest evidence of the
         // server's clock, so it is what the next trust check compares against.
         impl->server_time = server_time;
+    };
+
+    // **Recovery is a seam, installed by the auth module** (T18, D17).
+    //
+    // `core` must not call `auth::StartGuestSession` directly: that would make a core-only
+    // adopter link the auth module and turn the module boundary into a fiction. So the client
+    // holds a hook, and `auth` installs it when the adopter links that module - the same
+    // shape as the transport and state-writer seams.
+    //
+    // **The hook is consulted at rejection time, not at construction**, so a client that
+    // never authenticates simply has no hook and a 401 is delivered as a failure.
+    //
+    // **Set before the executor is constructed**, because the executor copies its settings.
+    // Setting it afterwards left the executor with an empty hook, so recovery never ran - and
+    // the tests caught it only because they assert on the wire rather than on the hook.
+    settings.on_session_rejected = [impl](const std::string& player_ulid,
+                                          std::function<void(bool)> on_done) -> bool {
+        if (!impl->recovery_hook) {
+            return false;
+        }
+        return impl->recovery_hook(player_ulid, std::move(on_done));
     };
 
     m_impl->executor.reset(new core::Executor(settings));
@@ -342,6 +383,11 @@ void Client::ClearSession()
     }
 }
 
+void Client::ClearSessionFor(const std::string& player_ulid)
+{
+    m_impl->players->ClearSession(player_ulid);
+}
+
 std::vector<std::string> Client::ListCachedPlayers() const
 {
     return m_impl->players->ListPlayers();
@@ -375,6 +421,12 @@ Optional<Player> Client::RestoreSession(const std::string& player_ulid)
 bool Client::IsAlive() const
 {
     return m_impl->alive != nullptr;
+}
+
+void Client::SetSessionRecoveryHook(
+    std::function<bool(const std::string&, std::function<void(bool)>)> hook)
+{
+    m_impl->recovery_hook = std::move(hook);
 }
 
 std::weak_ptr<bool> Client::GetLivenessToken() const
@@ -422,6 +474,15 @@ Optional<std::int64_t> Client::GetPlayerLastActiveAt(const std::string& player_u
         return Optional<std::int64_t>();
     }
     return record->last_active_at;
+}
+
+Optional<std::string> Client::GetGuestIdentifier(const std::string& player_ulid) const
+{
+    const core::PlayerRecord* record = m_impl->players->Find(player_ulid);
+    if (record == nullptr || record->guest_identifier.empty()) {
+        return Optional<std::string>();
+    }
+    return record->guest_identifier;
 }
 
 std::int64_t Client::GetServerTimeSeconds() const

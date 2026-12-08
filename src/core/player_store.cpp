@@ -89,7 +89,9 @@ void to_json(JsonBuilder& b, const Session& s)
     b.Set("public_uid", s.public_uid);
     b.Set("player_name", s.player_name);
     b.Set("player_id", s.player_id);
-    b.Set("player_created_at", s.player_created_at);    b.Set("seen_before", s.seen_before);
+    b.Set("player_created_at", s.player_created_at);
+    b.Set("refresh_token", s.refresh_token);
+    b.Set("seen_before", s.seen_before);
     b.Set("check_grant_notifications", s.check_grant_notifications);
 }
 
@@ -171,6 +173,7 @@ bool FromJson(const JsonValue& j, PlayerRecord& out)
             !ReadOptionalString(session, "player_ulid", s.player_ulid, error) ||
             !ReadOptionalString(session, "public_uid", s.public_uid, error) ||
             !ReadOptionalString(session, "player_name", s.player_name, error) ||
+            !ReadOptionalString(session, "refresh_token", s.refresh_token, error) ||
             !ReadOptionalBool(session, "seen_before", s.seen_before, error) ||
             !ReadOptionalBool(session, "check_grant_notifications",
                               s.check_grant_notifications, error)) {

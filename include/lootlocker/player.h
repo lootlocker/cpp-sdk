@@ -41,6 +41,14 @@ public:
 
     const std::string& GetPlayerUlid() const;
 
+    // The client this handle was made from.
+    //
+    // **Precondition: `IsValid()`.** A handle can outlive its client, and this returns the
+    // raw pointer the handle holds - so a caller that has not checked is dereferencing freed
+    // memory. It exists because a facade needs to reach the client to send a request, and
+    // there is no other way to name it from a handle.
+    Client& GetClient() const;
+
     // Whether the client this handle was made from is still alive.
     //
     // **A handle can outlive its client**, because `Client` is movable and the handle holds a

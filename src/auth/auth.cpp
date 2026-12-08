@@ -201,7 +201,111 @@ struct GuestSessionDef {
 
 } // namespace core
 
+namespace core {
+
+// DELETE /game/v1/session
+//
+// **The response is `{"success": true}`, not a 204.** The backend's `deleteSession` returns
+// `c.JSON(gamesession.DeleteResponse{Success: true})`, so the body is a JSON object with one
+// boolean. An earlier revision of the spec said 204; that was wrong, and a definition that
+// expected an empty body would have reported `MalformedResponse` on every successful end.
+//
+// **It carries the session token**, because the token is what identifies the session being
+// ended - there is no player id in the path or body.
+struct EndSessionDef {
+    static constexpr const char* kMethod = "DELETE";
+    static constexpr const char* kPath   = "/game/v1/session";
+
+    // The body is a JSON object, so an empty one is a malformed response rather than a
+    // success. Without this a 200 with no body would report success for a call that may not
+    // have ended anything.
+    static constexpr bool kAllowEmptyResponse = false;
+
+    struct Request {};
+    struct Response {
+        bool success = false;
+    };
+
+    static void ConstructQueryParameters(const Request&, QueryParameters&) {}
+    static void ConstructHeaders(const Request&, HeaderMap&) {}
+};
+//
+// **`success` is required.** The backend always sends it, and a body without it is a
+// malformed response rather than a success - a default of `false` would report a failure for
+// a call that worked, and a default of `true` would report success for one that did not.
+Result<Empty> from_json(const JsonValue& j, EndSessionDef::Response& out)
+{
+    Error error;
+    bool  success = false;
+    if (!ReadOptionalBool(j, "success", success, error)) {
+        return Result<Empty>::Fail(std::move(error));
+    }
+
+    const JsonValue value = j["success"];
+    if (value.GetKind() == JsonValue::Kind::Invalid ||
+        value.GetKind() == JsonValue::Kind::Null) {
+        Error missing;
+        missing.code    = ErrorCode::MalformedResponse;
+        missing.message = "the end-session response has no success field";
+        return Result<Empty>::Fail(std::move(missing));
+    }
+
+    out.success = success;
+    return Result<Empty>::Ok(Empty());
+}
+
+} // namespace core
+
 namespace auth {
+
+namespace {
+
+// Installs the recovery hook on the client, once.
+//
+// **Two strategies, chosen by what the player has** (T18). A player with a refresh token
+// refreshes. A player without one re-runs the original auth call using the persisted
+// identifier - which is the only option on every MVP auth path, because guest and white-label
+// both return a plain `PostSessionResponse` with no refresh token. That works because guest
+// continuity already depends on the identifier surviving a restart.
+void InstallSessionRecovery(Client& ll)
+{
+    ll.SetSessionRecoveryHook(
+        [&ll](const std::string& player_ulid, std::function<void(bool)> on_done) -> bool {
+            const Optional<Session> cached = ll.GetCachedSession(player_ulid);
+
+            // **A refresh token is the cheap path**, and the only one that does not re-run an
+            // auth call. No MVP auth path issues one, so this is currently unreachable - it
+            // is here because T15/T16 and the platform paths will populate it, and a recovery
+            // that silently ignored a token it had would be a bug waiting for the first
+            // platform auth.
+            if (cached.has_value() && !cached->refresh_token.empty()) {
+                // Not implemented: no MVP path issues a refresh token, so there is no
+                // endpoint to call and no way to test it. Reporting "cannot recover" is
+                // honest; pretending to refresh would be worse.
+                return false;
+            }
+
+            // The identifier path. A guest re-authenticates with the identifier its account
+            // was created with, so it comes back as the same player rather than a new one.
+            //
+            // **The identifier is passed explicitly**, not left to the staging slot: the slot
+            // is consumed on use, and a recovery that relied on it would work once and then
+            // silently create a new account on the second attempt.
+            const Optional<std::string> identifier = ll.GetGuestIdentifier(player_ulid);
+            if (!identifier.has_value() || identifier->empty()) {
+                return false;
+            }
+
+            GuestSessionInputs inputs;
+            inputs.guest_identifier = *identifier;
+
+            StartGuestSession(ll, inputs,
+                              [on_done](Result<Session> result) { on_done(result.Ok()); });
+            return true;
+        });
+}
+
+} // namespace
 
 RequestId StartGuestSession(Client& ll, SessionCallback on_done)
 {
@@ -212,6 +316,15 @@ RequestId StartGuestSession(Client& ll, const GuestSessionInputs& inputs,
                             SessionCallback on_done)
 {
     const Config& config = ll.GetConfig();
+
+    // **Installs the recovery hook on first use.** `core` cannot call `auth` (D17), so the
+    // module that knows how to re-authenticate is the one that registers the ability. Doing
+    // it here rather than in a separate `Install()` call means an adopter who links `auth`
+    // and starts a session gets recovery without having to know it exists.
+    //
+    // **Idempotent and cheap**: the hook is a lambda over the client, and re-installing it on
+    // every session start is a single assignment.
+    InstallSessionRecovery(ll);
 
     GuestSessionRequest request;
     request.game_key          = config.game_key;
@@ -252,6 +365,41 @@ RequestId StartGuestSession(Client& ll, const GuestSessionInputs& inputs,
                 ll.SetSession(result.Value());
             }
             on_done(std::move(result));
+        });
+}
+
+RequestId EndSession(Player& player, EndSessionCallback on_done)
+{
+    // **A handle whose client is gone cannot end anything.** Checked rather than
+    // dereferenced, because `Player` holds a raw pointer and a dead client is the one case
+    // that would be a crash rather than an error.
+    if (!player.IsValid()) {
+        Error error;
+        error.code    = ErrorCode::Cancelled;
+        error.message = "the client this player belongs to is gone";
+        on_done(Result<Empty>::Fail(std::move(error)));
+        return RequestId();
+    }
+
+    Client& ll = player.GetClient();
+
+    return core::Send<core::EndSessionDef>(
+        ll, core::EndSessionDef::Request(), player.GetPlayerUlid(),
+        [&ll, player_ulid = player.GetPlayerUlid(), on_done](Result<core::EndSessionDef::Response> result) {
+            if (!result.Ok()) {
+                // **The local session is left alone on failure.** The server may still
+                // consider the token alive, and clearing it locally would strand a player who
+                // could have kept playing.
+                on_done(Result<Empty>::Fail(result.Error(), result.RawBody()));
+                return;
+            }
+
+            // **The identity survives; only the session goes.** The guest identifier and the
+            // white-label credentials stay in the record, so the next launch re-authenticates
+            // as the same player rather than creating a new account.
+            ll.ClearSessionFor(player_ulid);
+
+            on_done(Result<Empty>::Ok(Empty(), result.RawBody()));
         });
 }
 

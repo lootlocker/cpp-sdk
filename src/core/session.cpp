@@ -29,6 +29,7 @@ Result<Empty> from_json(const JsonValue& j, Session& out)
     // Optional: an absent name genuinely means "not set", and the API omits the rest on
     // some auth paths.
     if (!core::ReadOptionalString(j, "player_name", out.player_name, error) ||
+        !core::ReadOptionalString(j, "refresh_token", out.refresh_token, error) ||
         !core::ReadOptionalBool(j, "seen_before", out.seen_before, error) ||
         !core::ReadOptionalBool(j, "check_grant_notifications", out.check_grant_notifications,
                                 error)) {

@@ -11,6 +11,7 @@
 // invent one will invent a different one on the next launch.
 
 #include <lootlocker/client.h>
+#include <lootlocker/player.h>
 #include <lootlocker/platform.h>
 #include <lootlocker/request_id.h>
 #include <lootlocker/result.h>
@@ -77,6 +78,10 @@ struct GuestSessionInputs {
 
 using SessionCallback = std::function<void(Result<Session>)>;
 
+// `Result<Empty>` rather than `Result<void>`: a `void` specialisation is a second code path
+// through every generic helper for no gain, and `Empty` is one empty struct.
+using EndSessionCallback = std::function<void(Result<Empty>)>;
+
 namespace auth {
 
 // POST /game/v2/session/guest
@@ -99,6 +104,28 @@ RequestId StartGuestSession(Client& ll, SessionCallback on_done);
 
 RequestId StartGuestSession(Client& ll, const GuestSessionInputs& inputs,
                             SessionCallback on_done);
+
+// DELETE /game/v1/session
+//
+// Ends the player's session server-side and clears it locally, so a handle that outlives the
+// call reports `NoSession` rather than a dead token.
+//
+// **Takes the player, not the client**, because ending a session is player-scoped: it ends
+// *that* player's session and leaves any other player's alone. A client-wide version would
+// have to guess which player the caller meant, which is the "default player" concept D29
+// rejects.
+//
+// **The identity survives.** The guest identifier and the white-label credentials stay in the
+// record, so the next launch re-authenticates as the same player rather than creating a new
+// account. Ending a session is not deleting a player.
+//
+// **The local session is cleared on success only.** A failed call leaves the token in place,
+// because the server may still consider it alive - clearing it locally would strand a player
+// who could have kept playing.
+//
+// Returns the id the executor assigned. The callback fires on the thread that calls
+// `Client::Update()` (D5).
+RequestId EndSession(Player& player, EndSessionCallback on_done);
 
 } // namespace auth
 } // namespace lootlocker

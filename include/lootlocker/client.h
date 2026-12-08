@@ -13,11 +13,11 @@
 #include <lootlocker/result.h>
 #include <lootlocker/session.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
-
 namespace lootlocker {
 
 class Client;
@@ -124,6 +124,13 @@ public:
     // a session server-side.
     void ClearSession();
 
+    // Clears one player's session, keeping the identity.
+    //
+    // **For `auth::EndSession`**, which knows which player it ended and must not rely on
+    // "the active player" - a client with several players would otherwise clear whichever one
+    // happened to be most recently saved.
+    void ClearSessionFor(const std::string& player_ulid);
+
     // --- per-player state (D8, D29) ----------------------------------------
 
     // Reads the persisted players from the state writer.
@@ -203,6 +210,14 @@ public:
     // unknown. `0` means "never active", which is not trustworthy.
     Optional<std::int64_t> GetPlayerLastActiveAt(const std::string& player_ulid) const;
 
+    // The guest identifier a player's account was created with, or empty when it is unknown
+    // or the player did not authenticate as a guest.
+    //
+    // **For session recovery** (T18): a guest whose token was rejected re-authenticates with
+    // this identifier, so it comes back as the same player rather than a new account. It
+    // survives `EndSession`, which is what makes that possible.
+    Optional<std::string> GetGuestIdentifier(const std::string& player_ulid) const;
+
     // The server's time as of the most recent response, in UTC epoch seconds.
     //
     // **The server's clock, not the local one.** `last_active_at` comes from a response's
@@ -221,6 +236,22 @@ public:
     // rules out.
     bool IsAlive() const;
 
+    // How to recover a rejected session, installed by the auth module (T18).
+    //
+    // **A seam, not a hardcoded call.** `core` must not depend on `auth` (D17), so the client
+    // holds a hook and the auth module installs it. An adopter that links only `core` has no
+    // hook, and a 401 is delivered as a failure - which is the honest answer, because there
+    // is no session to recover.
+    //
+    // The hook returns true when recovery was started, in which case the rejected request is
+    // held and retried once the callback fires with `true`. It returns false when there is
+    // nothing to recover with.
+    //
+    // **Not for adopters.** It is public because a module target has to reach it and `src/`
+    // is not on an adopter's include path (D18), the same reason `core::GetExecutor` is
+    // declared here.
+    void SetSessionRecoveryHook(
+        std::function<bool(const std::string&, std::function<void(bool)>)> hook);
 private:
     // The liveness token a `Player` holds weakly. Private, because an adopter has no reason
     // to see it and `IsValid()` is the question they actually want to ask.

@@ -103,6 +103,13 @@ if(TARGET LootLocker::auth)
     add_executable(test_auth test_auth.cpp)
     target_link_libraries(test_auth PRIVATE LootLocker::auth lootlocker_compile_options)
     add_test(NAME auth COMMAND test_auth)
+
+    # End session and session recovery (T18). Links the auth module because recovery is
+    # installed by it, and reaches into `core` for the definition layer the probe uses.
+    add_executable(test_session_recovery test_session_recovery.cpp)
+    target_link_libraries(test_session_recovery PRIVATE LootLocker::auth lootlocker_compile_options)
+    target_include_directories(test_session_recovery PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+    add_test(NAME session_recovery COMMAND test_session_recovery)
 endif()
 
 # The end-to-end transport test (T11, owner 2026-11-13): a real round trip through the real

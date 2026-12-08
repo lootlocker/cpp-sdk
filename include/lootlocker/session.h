@@ -35,6 +35,17 @@ struct Session {
     // this is always UTC regardless of what the server sent.
     std::int64_t  player_created_at = 0;
 
+    // The token that buys a new session without re-authenticating, when the auth path issues
+    // one.
+    //
+    // **Empty on every MVP auth path.** Only the platform auth endpoints (Apple, Google,
+    // Nintendo, Xbox, Epic, Meta, Discord) return a refresh token; `startGuestSession` and
+    // the white-label exchange return a plain `PostSessionResponse`. So for the MVP this is
+    // always empty, and recovery re-authenticates with the persisted identifier instead.
+    // It is modelled now because T15/T16 and the platform paths will populate it, and a
+    // second migration later is worse than an unused field now.
+    std::string   refresh_token;
+
     bool          seen_before = false;
 
     // Whether the player has new grant information to check. Live: the backend computes it
