@@ -120,6 +120,23 @@ struct ExecutorSettings {
     // Empty means "no session support", same as `session_token`.
     std::function<void(const std::string&, std::int64_t)> on_session_extended;
 
+    // Called when an authenticated request is rejected with 401/403, to recover the session
+    // and let the request be retried.
+    //
+    // **The executor owns the decision, not the caller** (T18). A caller that had to handle
+    // this itself would get it wrong in the same way for every endpoint, and the retry has to
+    // reuse the same `RequestId` so a server log shows one id across the recovery.
+    //
+    // Returns true when recovery was started, in which case the request is held rather than
+    // delivered and is retried once the callback fires. Returns false when there is nothing
+    // to recover with, in which case the 401 is delivered as a failure.
+    //
+    // **Called at most once per request.** A second 401 after a successful recovery is
+    // delivered: the token was fresh and still rejected, so the problem is not the token.
+    //
+    // Empty means "no recovery", which is what a test that does not care gets.
+    std::function<bool(const std::string&, std::function<void(bool)>)> on_session_rejected;
+
     std::weak_ptr<Logger> logger;
 
     // Empty when the config was usable. A non-empty error makes every submission reject with
@@ -203,6 +220,18 @@ private:
         // Attempts started so far, 1-based once the first one begins.
         int attempts = 0;
 
+        // Whether recovery has already been tried for this request. **Once per request**, so
+        // a second 401 after a successful recovery is delivered rather than looping.
+        bool recovery_attempted = false;
+
+        // Whether the request is waiting on a recovery attempt. Held rather than promoted
+        // until the recovery callback fires.
+        bool awaiting_recovery = false;
+
+        // Set by the recovery callback when recovery failed, so the original rejection is
+        // delivered on the next `Update()` rather than from inside the callback.
+        bool recovery_failed = false;
+
         // Not before this time. Set on submit and on every retry.
         std::int64_t ready_at_ms = 0;
 
@@ -244,6 +273,7 @@ private:
     std::weak_ptr<Logger>          m_logger;
     std::function<std::string(const std::string&)> m_session_token;
     std::function<void(const std::string&, std::int64_t)> m_on_session_extended;
+    std::function<bool(const std::string&, std::function<void(bool)>)> m_on_session_rejected;
 
     std::int64_t m_last_tick_ms = 0;
     bool         m_has_ticked = false;
