@@ -235,6 +235,17 @@ if(TARGET LootLocker::auth)
     add_executable(test_steam test_steam.cpp)
     target_link_libraries(test_steam PRIVATE LootLocker::auth lootlocker_compile_options)
     add_test(NAME steam COMMAND test_steam)
+
+    # The central event system (T11c). Links the auth module because the headline verification
+    # is a 401-triggered refresh, which only the auth module's recovery hook can produce - and
+    # reaches into `core` for the definition layer the probe uses.
+    add_executable(test_events test_events.cpp)
+    if(LOOTLOCKER_TEST_DLL_DEP)
+        add_dependencies(test_events ${LOOTLOCKER_TEST_DLL_DEP})
+    endif()
+    target_link_libraries(test_events PRIVATE LootLocker::auth lootlocker_compile_options)
+    target_include_directories(test_events PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+    add_test(NAME events COMMAND test_events)
 endif()
 
 # Broadcasts (T17). Links the broadcasts module, so it exercises the real module target -

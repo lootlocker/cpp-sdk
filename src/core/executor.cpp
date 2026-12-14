@@ -46,6 +46,7 @@ Executor::Executor(const ExecutorSettings& settings)
       m_session_token(settings.session_token),
       m_on_session_extended(settings.on_session_extended),
       m_on_session_rejected(settings.on_session_rejected),
+      m_on_session_expired(settings.on_session_expired),
       m_rate_limiter(settings.rate_limit, *settings.clock)
 {
 }
@@ -341,11 +342,24 @@ void Executor::FinishOrRetry(RequestId id, Completion completion, std::int64_t n
     // an expired token - it does not use 401 - so treating only 401 as recoverable would miss
     // every expired session.
     const bool session_rejected = (completion.status_code == 401 || completion.status_code == 403);
-    if (session_rejected && m_on_session_rejected && entry.request.requires_session &&
-        !entry.request.player_ulid.empty() && !entry.recovery_attempted) {
+    if (session_rejected && entry.request.requires_session && !entry.request.player_ulid.empty() &&
+        !entry.recovery_attempted) {
         entry.recovery_attempted = true;
         entry.in_flight          = false;
         entry.transfer           = 0;
+
+        // **`SessionExpired` is published whether or not recovery is possible** (T11c). The
+        // token was rejected, so the session is gone - that is a fact about the session, not
+        // about whether this SDK can get a new one. A game that turned recovery off still
+        // needs to hear that its session died, and this is the only way it can find out: the
+        // 401 is delivered to one caller, and every other subscriber would otherwise never
+        // know.
+        //
+        // Published before the recovery attempt, so a handler sees "expired" before
+        // "refreshed" - which is the order the two happened in.
+        if (m_on_session_expired) {
+            m_on_session_expired(entry.request.player_ulid);
+        }
 
         // Held, not promoted: `awaiting_recovery` keeps phase 3 from sending it again before
         // the recovery has finished.
@@ -374,6 +388,13 @@ void Executor::FinishOrRetry(RequestId id, Completion completion, std::int64_t n
 
                 if (recovered) {
                     // Ready now, so phase 3 promotes it on the next `Update()`.
+                    //
+                    // **`SessionRefreshed` is not published here.** The recovery's own auth
+                    // call stores the new session, and `Client::SetSession` is the single
+                    // funnel every session change passes through - so it is the one place
+                    // that can tell "a session replaced an existing one" from "a session came
+                    // into being", and it publishes there. Publishing here as well would
+                    // report the same refresh twice.
                     waiting.ready_at_ms = 0;
                 } else {
                     // Recovery failed, so the original rejection is what the caller gets.
