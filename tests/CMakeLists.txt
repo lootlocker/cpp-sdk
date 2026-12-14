@@ -246,6 +246,26 @@ if(TARGET LootLocker::auth)
     target_link_libraries(test_events PRIVATE LootLocker::auth lootlocker_compile_options)
     target_include_directories(test_events PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
     add_test(NAME events COMMAND test_events)
+
+    # The built-in scheduler (T11b). Links auth, because the flow it has to drive end to end
+    # with no host loop is the auth flow.
+    #
+    # **Threads, because the test starts and counts them.** Counting the process's threads is
+    # how "constructing a client without a scheduler starts no thread" is asserted as a fact
+    # rather than as agreement with a flag, and that needs the platform's thread library on
+    # toolchains where `std::thread` is not free (glibc before 2.34).
+    add_executable(test_scheduler test_scheduler.cpp)
+    if(LOOTLOCKER_TEST_DLL_DEP)
+        add_dependencies(test_scheduler ${LOOTLOCKER_TEST_DLL_DEP})
+    endif()
+    target_link_libraries(test_scheduler PRIVATE LootLocker::auth lootlocker_compile_options)
+    target_link_libraries(test_scheduler PRIVATE Threads::Threads)
+    add_test(NAME scheduler COMMAND test_scheduler)
+
+    # A scheduler test that hangs must fail the job rather than block CI: this suite waits on a
+    # condition variable for a thread to do something, which is exactly the shape that hangs
+    # when the thread is broken.
+    set_tests_properties(scheduler PROPERTIES TIMEOUT 120)
 endif()
 
 # Broadcasts (T17). Links the broadcasts module, so it exercises the real module target -

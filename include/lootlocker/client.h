@@ -23,6 +23,7 @@ namespace lootlocker {
 
 class Client;
 class IStateWriter;
+class Scheduler;
 
 namespace core {
 class Executor;
@@ -49,6 +50,15 @@ public:
     // rejected with `InvalidConfig`, and nothing is sent. That is deliberate - a game that
     // ships a bad config gets a clear error in its log rather than a crash at startup.
     explicit Client(const Config& config);
+
+    // The opt-in driver (D5). **This is the only constructor that starts a thread**, and it
+    // starts one only because the adopter named a scheduler. The plain constructor above
+    // starts nothing.
+    //
+    // The scheduler is attached before this returns, so a request submitted immediately after
+    // construction is already being driven.
+    Client(const Config& config, Scheduler& scheduler);
+
     ~Client();
 
     Client(const Client&)            = delete;   // one owner, no copies
@@ -58,6 +68,15 @@ public:
     //
     // Does a frame's worth of work, not one item: it polls, retries, promotes and delivers
     // in one call. Callbacks fire here, on the calling thread (D5).
+    //
+    // **With a scheduler attached, only the scheduler's thread may call this** (R15). The
+    // first tick after an attach names that thread; a call from any other thread is refused,
+    // does no work, and returns false - which stops a `while (Update())` loop rather than
+    // letting two loops race over one queue. The refusal is logged once, because a host loop
+    // that ignores it would otherwise fill the log at frame rate.
+    //
+    // The check is skipped entirely when no scheduler is attached, so the default
+    // single-threaded contract is unchanged and costs nothing.
     bool Update();
 
     // The central event system (D22, T11c).
@@ -72,6 +91,24 @@ public:
     //
     // Handlers fire from `Update()` (D5), never from inside a request.
     EventSystem& Events();
+
+    // Registers a scheduler as this client's driver, returning false when one is already
+    // attached (R15).
+    //
+    // **The client decides, not the scheduler.** Only the client knows whether something else
+    // already ticks it, so this is the gate: a scheduler that is refused starts no thread at
+    // all. Attaching the same scheduler twice is a no-op that returns true.
+    //
+    // **Not for adopters.** It is public because `Scheduler` implementations have to reach it
+    // and `src/` is not on an adopter's include path (D18), the same reason
+    // `SetSessionRecoveryHook` is. An adopter names a scheduler in the constructor.
+    bool AttachScheduler(Scheduler& scheduler);
+
+    // Releases a scheduler, if it is the one attached. Called by the scheduler's own
+    // `Detach`, and by the client's destructor.
+    //
+    // **Not for adopters**, for the same reason as `AttachScheduler`.
+    void DetachScheduler(Scheduler& scheduler);
 
     // The config the client was built with, after validation.
     const Config& GetConfig() const;

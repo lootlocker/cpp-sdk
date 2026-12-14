@@ -4,6 +4,7 @@
 #include <lootlocker/http_transport.h>
 #include <lootlocker/log.h>
 #include <lootlocker/player.h>
+#include <lootlocker/scheduler.h>
 #include <lootlocker/state_writer.h>
 
 #include "clock.h"
@@ -12,7 +13,9 @@
 #include "player_store.h"
 
 #include <cstdio>
+#include <mutex>
 #include <random>
+#include <thread>
 #include <utility>
 
 namespace lootlocker {
@@ -113,6 +116,39 @@ struct Client::Impl {
 
     core::SteadyClock clock;
     std::unique_ptr<core::Executor> executor;
+
+    // The scheduler driving this client, or null when the adopter drives it (R15).
+    //
+    // **A raw pointer, and the client does not own it.** The adopter constructs the scheduler
+    // and names it; the client only remembers who it is, so it can ask that specific one to
+    // stop and can tell a second one that the post is taken. Ownership the other way round
+    // would make the client's constructor the thing that starts a thread, which is exactly
+    // what D5 forbids.
+    Scheduler* scheduler = nullptr;
+
+    // The thread allowed to call `Update()` while a scheduler is attached.
+    //
+    // **Recorded on the first tick, not at attach time.** `Attach` runs on the constructing
+    // thread, but the ticking thread belongs to the scheduler and there is no way to name it
+    // from outside - so the first call is what names it. Whoever ticks first wins, and the
+    // other driver is the one that gets refused, which is the only answer that keeps a single
+    // thread driving one queue.
+    std::thread::id driver_thread;
+    bool            driver_thread_known = false;
+
+    // So a refused driver is told once, not once per frame. A host loop that keeps calling
+    // `Update()` after a scheduler was attached would otherwise produce a log line per frame
+    // until the process exits.
+    bool refusal_logged = false;
+
+    // Guards the three fields above.
+    //
+    // **They are read on the tick thread and written on the attaching and destroying
+    // threads**, which is the one place in the client where two threads genuinely meet. The
+    // mutex is held only across those few field accesses - never across `Update()`, because
+    // `Update()` runs adopter callbacks and holding a client lock across arbitrary code is how
+    // a lock order gets invented by accident.
+    std::mutex driver_mutex;
 };
 
 namespace {
@@ -288,10 +324,84 @@ Client::Client(const Config& config) : m_impl(new Impl())
     m_impl->executor.reset(new core::Executor(settings));
 }
 
-Client::~Client() = default;
+Client::Client(const Config& config, Scheduler& scheduler) : Client(config)
+{
+    // Delegating, so the two constructors cannot drift: a client with a scheduler is the same
+    // client, plus a driver. The scheduler decides whether it accepts the post; if it refuses
+    // because something else already drives this client, the client is still usable and is
+    // simply caller-pumped, which is the honest outcome rather than a half-attached one.
+    scheduler.Attach(*this);
+}
+
+Client::~Client()
+{
+    // **The scheduler is stopped before anything a tick touches is destroyed.**
+    //
+    // `Detach` joins the thread, so this is a wait rather than a race: an adopter who destroys
+    // the client while a tick is in progress gets a client that is not destroyed until that
+    // tick finishes. Destroying the executor first would leave the tick reading freed memory,
+    // which is the failure a scheduler makes far more likely than a host loop ever did.
+    //
+    // Read under the lock and cleared, so a `Detach` running on the scheduler's own thread (an
+    // adopter destroying the scheduler while a tick runs) does not double-detach.
+    Scheduler* scheduler = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
+        scheduler = m_impl->scheduler;
+        m_impl->scheduler = nullptr;
+    }
+    if (scheduler != nullptr) {
+        scheduler->Detach();
+    }
+}
 
 bool Client::Update()
 {
+    // **With a scheduler attached, the client belongs to one thread** (R15).
+    //
+    // The executor is single-threaded by contract, and a contract that is only documented is
+    // one an adopter will eventually break - usually by keeping their own `while (Update())`
+    // loop after handing the client to a scheduler. Two loops over one queue is a data race
+    // with a friendly name, so here the contract is enforced: the first tick after an attach
+    // names the thread, and any other thread is refused.
+    //
+    // Refused means "does no work and returns false", not "blocks". Returning false is what
+    // stops a `while (Update())` loop at its first iteration instead of letting it spin
+    // forever against a queue another thread is draining.
+    //
+    // **The check is skipped entirely when no scheduler is attached**, so the default
+    // single-threaded contract - a host loop, called from wherever the host likes - is
+    // unchanged and pays nothing for a feature it does not use.
+    {
+        std::unique_lock<std::mutex> lock(m_impl->driver_mutex);
+        if (m_impl->scheduler != nullptr) {
+            const std::thread::id self = std::this_thread::get_id();
+            if (!m_impl->driver_thread_known) {
+                m_impl->driver_thread       = self;
+                m_impl->driver_thread_known = true;
+            } else if (m_impl->driver_thread != self) {
+                const bool log_it = !m_impl->refusal_logged;
+                m_impl->refusal_logged = true;
+                lock.unlock();
+                if (log_it) {
+                    // The injected logger if it is alive, otherwise the default this client
+                    // owns - the same resolution the constructor does, for the same reason.
+                    std::shared_ptr<Logger> sink = m_impl->config.logger.lock();
+                    if (!sink) {
+                        sink = m_impl->owned_logger;
+                    }
+                    if (sink) {
+                        sink->Log(LogLevel::Error,
+                                  "Client::Update() called from a second thread while a "
+                                  "scheduler is attached; the call was refused. Detach the "
+                                  "scheduler before driving the client from your own loop.");
+                    }
+                }
+                return false;
+            }
+        }
+    }
+
     // The executor is driven even when the config is invalid, because that is the only way
     // a rejected request's handler ever runs. `Submit` on an invalid client rejects with
     // `InvalidConfig` and queues the handler; skipping `Update()` here would leave those
@@ -324,6 +434,43 @@ bool Client::Update()
 EventSystem& Client::Events()
 {
     return m_impl->events;
+}
+
+bool Client::AttachScheduler(Scheduler& scheduler)
+{
+    std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
+
+    if (m_impl->scheduler == &scheduler) {
+        // Attaching the same scheduler twice is a no-op, not a failure. A scheduler that
+        // re-attaches after a `Detach` is doing something reasonable, and refusing it would
+        // make "attach" mean something different the second time.
+        return true;
+    }
+    if (m_impl->scheduler != nullptr) {
+        // Already driven. This is the R15 gate, and it is here because only the client knows
+        // whether something else already ticks it - a scheduler cannot.
+        return false;
+    }
+
+    m_impl->scheduler            = &scheduler;
+    m_impl->driver_thread_known  = false;
+    m_impl->refusal_logged       = false;
+    return true;
+}
+
+void Client::DetachScheduler(Scheduler& scheduler)
+{
+    std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
+
+    // Only the attached one is released. A stale scheduler that was refused must not detach
+    // the one that was actually accepted.
+    if (m_impl->scheduler != &scheduler) {
+        return;
+    }
+
+    m_impl->scheduler            = nullptr;
+    m_impl->driver_thread_known  = false;
+    m_impl->refusal_logged       = false;
 }
 
 const Config& Client::GetConfig() const
