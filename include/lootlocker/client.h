@@ -8,6 +8,7 @@
 // nothing; requests move only when someone calls `Update()`.
 
 #include <lootlocker/config.h>
+#include <lootlocker/events.h>
 #include <lootlocker/optional.h>
 #include <lootlocker/player.h>
 #include <lootlocker/result.h>
@@ -58,6 +59,19 @@ public:
     // Does a frame's worth of work, not one item: it polls, retries, promotes and delivers
     // in one call. Callbacks fire here, on the calling thread (D5).
     bool Update();
+
+    // The central event system (D22, T11c).
+    //
+    // **On the client, not on `Player`** (D29): each event carries the player it is for, so a
+    // game that holds several handles to one player does not get several subscriptions to the
+    // same event. `Player` stays a thin, copyable, stateless view.
+    //
+    // **Subscribe once and hear about it whichever call triggered it.** A session can expire
+    // from any request, at any time, with no call site to attach a callback to - which is the
+    // whole reason this exists rather than a per-call callback.
+    //
+    // Handlers fire from `Update()` (D5), never from inside a request.
+    EventSystem& Events();
 
     // The config the client was built with, after validation.
     const Config& GetConfig() const;

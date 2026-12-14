@@ -150,6 +150,7 @@ add_library(lootlocker_core STATIC
     src/core/session.cpp
     src/core/state_writer.cpp
     src/core/executor.cpp
+    src/core/events.cpp
     src/core/client.cpp
 )
 

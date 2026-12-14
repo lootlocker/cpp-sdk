@@ -90,6 +90,15 @@ struct Client::Impl {
     // to adopt whatever a previous run left there.
     bool guest_recovery_claimed = false;
 
+    // The central event system (D22, T11c).
+    //
+    // **Owned by value, and destroyed with the client.** That is what makes "no event is
+    // delivered after the client is destroyed" true without the client tracking anything: the
+    // bus's state is a `shared_ptr` the `EventSystem` holds the only strong reference to, so
+    // every outstanding `Subscription` expires with it and a handle that outlives the client
+    // unsubscribes from nothing rather than dereferencing freed memory.
+    EventSystem events;
+
     // The writer to use, constructing the default on first call.
     std::shared_ptr<IStateWriter> ResolveStateWriter() const
     {
@@ -260,6 +269,22 @@ Client::Client(const Config& config) : m_impl(new Impl())
         return impl->recovery_hook(player_ulid, std::move(on_done));
     };
 
+    // **`SessionExpired` is published from here and nowhere else** (T11c). The other three
+    // session events are store transitions, so `SetSession` and `ClearSessionFor` publish
+    // them - they are the single funnel every session change passes through, and the only
+    // places that can tell a refresh from a start. Expiry is different: it is detected from a
+    // response, which only the executor sees.
+    //
+    // **No session is carried**, because an expired session has nothing to carry - that is
+    // what expired means. The ULID is, because "which player" is the question a handler asks
+    // first.
+    settings.on_session_expired = [impl](const std::string& player_ulid) {
+        SessionEvent event;
+        event.type        = EventType::SessionExpired;
+        event.player_ulid = player_ulid;
+        impl->events.Publish(event);
+    };
+
     m_impl->executor.reset(new core::Executor(settings));
 }
 
@@ -271,7 +296,26 @@ bool Client::Update()
     // a rejected request's handler ever runs. `Submit` on an invalid client rejects with
     // `InvalidConfig` and queues the handler; skipping `Update()` here would leave those
     // handlers stranded for ever, which is the opposite of what "inert" should mean.
-    return m_impl->executor->Update();
+    const bool busy = m_impl->executor->Update();
+
+    // **Events are delivered after the executor, in the same frame** (D5, T11c). A request
+    // that expired a session publishes from inside `Update()`, and the handler that hears
+    // about it runs here - so a game sees the event and the request's own callback in one
+    // frame rather than one frame apart.
+    //
+    // **After, not before**, so an event published by this frame's completions is delivered
+    // in this frame. Delivering first would add a frame of latency to every event for no
+    // reason.
+    m_impl->events.Dispatch();
+
+    // `Dispatch()` cannot make the client busy: it delivers what is already queued and
+    // publishes nothing itself. So the executor's answer is the answer.
+    return busy;
+}
+
+EventSystem& Client::Events()
+{
+    return m_impl->events;
 }
 
 const Config& Client::GetConfig() const
@@ -353,12 +397,19 @@ void Client::SetSession(const Session& session, const std::string& guest_identif
     record.player_ulid = session.player_ulid;
     record.session     = session;
 
+    // **Whether this replaced a session or created one** (T11c). Read before the save, because
+    // after it the answer is always "there is a session". This is the only place that can tell
+    // the two apart: every auth path and every recovery funnels through here, so a publisher
+    // anywhere else would either miss a path or report the same change twice.
+    bool had_session = false;
+
     // Preserve the guest identifier if one is already stored, so setting a session does not
     // wipe the thing guest continuity depends on.
     if (const core::PlayerRecord* existing = m_impl->players->Find(session.player_ulid)) {
         record.guest_identifier  = existing->guest_identifier;
         record.white_label_email = existing->white_label_email;
         record.white_label_token = existing->white_label_token;
+        had_session              = existing->session.has_value();
     }
 
     // **The identifier comes from the caller, not from a shared slot** (T9h).
@@ -376,19 +427,45 @@ void Client::SetSession(const Session& session, const std::string& guest_identif
     }
 
     m_impl->players->Save(record);
+
+    // **Published after the save, so a handler that reads the session sees the new one.**
+    // `SessionStarted` when there was nothing to replace, `SessionRefreshed` when there was -
+    // which is the distinction the two event types exist to make, and the reason this cannot
+    // be published from the auth paths: they do not know whether the player already had a
+    // session, and a recovery and a fresh start look identical from there.
+    SessionEvent event;
+    event.type        = had_session ? EventType::SessionRefreshed : EventType::SessionStarted;
+    event.player_ulid = session.player_ulid;
+    event.session     = session;
+    m_impl->events.Publish(event);
 }
 
 void Client::ClearSession()
 {
     const Optional<std::string> active = m_impl->players->ActivePlayer();
     if (active.has_value()) {
-        m_impl->players->ClearSession(*active);
+        // **Through `ClearSessionFor`, not the store directly**, so the one path that clears a
+        // session is also the one path that publishes `SessionEnded`. A second call into the
+        // store here would be a second place to remember.
+        ClearSessionFor(*active);
     }
 }
 
 void Client::ClearSessionFor(const std::string& player_ulid)
 {
+    // **`SessionEnded` only when there was a session to end.** `ClearSessionFor` is also the
+    // path a failed restore takes, and reporting an end for a session that never existed
+    // would tell a game its player had been logged out when they never were.
+    const bool had_session = m_impl->players->SessionToken(player_ulid).empty() == false;
+
     m_impl->players->ClearSession(player_ulid);
+
+    if (had_session) {
+        SessionEvent event;
+        event.type        = EventType::SessionEnded;
+        event.player_ulid = player_ulid;
+        m_impl->events.Publish(event);
+    }
 }
 
 std::vector<std::string> Client::ListCachedPlayers() const

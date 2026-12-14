@@ -11,6 +11,7 @@
 // own clock arithmetic, and folding it in now would mean writing the queue twice.
 
 #include <lootlocker/config.h>
+#include <lootlocker/events.h>
 #include <lootlocker/header_map.h>
 #include <lootlocker/http_transport.h>
 #include <lootlocker/log.h>
@@ -119,6 +120,24 @@ struct ExecutorSettings {
     //
     // Empty means "no session support", same as `session_token`.
     std::function<void(const std::string&, std::int64_t)> on_session_extended;
+
+    // Called when an authenticated request is rejected with 401/403, before any recovery is
+    // attempted (D22, T11c).
+    //
+    // **`SessionExpired` is published from here and nowhere else.** The other three session
+    // events are store transitions, so `Client::SetSession` and `Client::ClearSessionFor`
+    // publish them - they are the single funnel every session change passes through, and the
+    // only places that can tell a refresh from a start. Expiry is different: it is detected
+    // from a response, which only the executor sees.
+    //
+    // **Published whether or not recovery is possible.** The token was rejected, so the
+    // session is gone - that is a fact about the session, not about whether this SDK can get a
+    // new one. A game that turned recovery off still needs to hear it, and this is the only
+    // way it can: the 401 is delivered to one caller, and every other subscriber would
+    // otherwise never know.
+    //
+    // Empty means "no events", which is what a test that does not care gets.
+    std::function<void(const std::string&)> on_session_expired;
 
     // Called when an authenticated request is rejected with 401/403, to recover the session
     // and let the request be retried.
@@ -282,6 +301,7 @@ private:
     std::function<std::string(const std::string&)> m_session_token;
     std::function<void(const std::string&, std::int64_t)> m_on_session_extended;
     std::function<bool(const std::string&, std::function<void(bool)>)> m_on_session_rejected;
+    std::function<void(const std::string&)> m_on_session_expired;
 
     std::int64_t m_last_tick_ms = 0;
     bool         m_has_ticked = false;
