@@ -116,6 +116,21 @@ private:
     // expires when the client is destroyed, so `IsValid()` can answer without touching the
     // client - which is the whole point, because touching a destroyed client is the bug.
     std::weak_ptr<bool> m_client_alive;
+
+    // The lazily constructed facade, one per module.
+    //
+    // **`shared_ptr`, not `unique_ptr`, because the handle must stay copyable.** `Result<Player>`
+    // and `Optional<Player>` both copy the handle, and a `unique_ptr` member would make it
+    // move-only - a breaking change to a type D29 says is copyable by design. A `shared_ptr`
+    // also works with an incomplete type, so this header still includes no module header: the
+    // deleter is captured where the type is complete, in the module's own translation unit.
+    //
+    // **Null until the first `Get`.** A handle that never touches a facade pays one null
+    // pointer, and copying it copies a null pointer rather than bumping a refcount.
+    //
+    // Two copies of one handle share one facade, which is correct: a facade is an immutable
+    // (client, ULID) pair, so there is nothing for them to disagree about.
+    std::shared_ptr<BroadcastsFacade> m_broadcasts_facade;
 };
 
 } // namespace lootlocker
