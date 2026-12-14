@@ -47,7 +47,7 @@ Config MakeConfig(std::shared_ptr<NullStateWriter>& keep_alive)
 {
     Config config;
     config.domain_key   = "testdomain";
-    config.game_key     = "testgamekey";
+    config.game_api_key     = "testgamekey";
     config.game_version = "1.0.0";
 
     // **A `NullStateWriter`, not the default `FileStateWriter`.** The default reads and

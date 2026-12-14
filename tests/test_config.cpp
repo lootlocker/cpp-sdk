@@ -26,7 +26,7 @@ Config MakeValid()
 {
     Config c;
     c.domain_key = "1g9glch3";
-    c.game_key = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
+    c.game_api_key = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
     c.game_version = "1.2.1";
     return c;
 }
@@ -65,7 +65,7 @@ void TestMissingDomainKeyIsInvalid()
 void TestMissingBothKeysIsInvalid()
 {
     Config c = MakeValid();
-    c.game_key.clear();
+    c.game_api_key.clear();
     c.game_api_key.clear();
 
     const auto e = lootlocker::ValidateConfig(c);
@@ -76,7 +76,7 @@ void TestMissingBothKeysIsInvalid()
 void TestSteamKeyAloneIsValid()
 {
     Config c = MakeValid();
-    c.game_key.clear();
+    c.game_api_key.clear();
     c.game_api_key = "steam_key";
 
     CHECK(lootlocker::ValidateConfig(c).Ok());
@@ -125,7 +125,7 @@ void TestCliAppliesLongFlags()
     const auto r = lootlocker::config_cli::Apply(7, argv, c);
     CHECK(r.Ok());
     CHECK_EQ(c.domain_key, "abc");
-    CHECK_EQ(c.game_key, "xyz");
+    CHECK_EQ(c.game_api_key, "xyz");
     CHECK_EQ(c.game_version, "1.0.0");
     CHECK(c.is_development);
 }
@@ -159,7 +159,7 @@ void TestFileLoaderParsesJson()
 
     CHECK(r.Ok());
     CHECK_EQ(c.domain_key, "abc");
-    CHECK_EQ(c.game_key, "k");
+    CHECK_EQ(c.game_api_key, "k");
     CHECK_EQ(c.game_version, "1.0.0");
     CHECK(c.is_development);
 }

@@ -34,7 +34,7 @@ Config MakeConfig(const std::string& base_url)
 {
     Config config;
     config.domain_key = "1g9glch3";
-    config.game_key = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
+    config.game_api_key = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
     config.game_version = "1.2.1";
     config.base_url = base_url;
     config.log_level = LogLevel::NoLogging;
@@ -320,7 +320,7 @@ void TestInvalidPolicyDoesNotAllocateInTheClient()
     // no-exceptions build that terminates the client, which defeats the point of validating.
     Config config;
     config.domain_key = "1g9glch3";
-    config.game_key = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
+    config.game_api_key = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
     config.game_version = "1.2.1";
     config.rate_limit.tripwire_window_seconds = 2000000000;
     config.rate_limit.seconds_per_bucket = 1;

@@ -76,11 +76,44 @@ struct GuestSessionInputs {
     std::optional<SessionOptionals> optionals;
 };
 
+// The white-label credentials. Email and password, because that is what the login endpoint
+// takes; the token it returns is the SDK's business, not the caller's.
+struct WhiteLabelCredentials {
+    std::string email;
+    std::string password;
+};
+
+// The white-label login response, before the LootLocker session exists.
+//
+// **`session_token` here is the white-label token, not the game session token.** They are
+// two different tokens from two different endpoints, and conflating them is the mistake this
+// type exists to make impossible: a caller that stored this one as the session token would
+// send it as `x-session-token` and get a 401 on every call.
+//
+// **Only `session_token` is modelled, and that is the whole response.** The login endpoint
+// returns the white-label user (`id`, `game_id`, `email`, the timestamps) and no player
+// identity at all - the player does not exist until the exchange creates one. So there is no
+// `player_ulid` or `public_uid` to carry here, and inventing them would be a field that is
+// always empty.
+struct WhiteLabelSession {
+    std::string session_token;
+};
+
 using SessionCallback = std::function<void(Result<Session>)>;
+
+// The white-label login result, before the exchange. Separate from `SessionCallback` because
+// the token it carries is not a session token.
+using WhiteLabelCallback = std::function<void(Result<WhiteLabelSession>)>;
 
 // `Result<Empty>` rather than `Result<void>`: a `void` specialisation is a second code path
 // through every generic helper for no gain, and `Empty` is one empty struct.
 using EndSessionCallback = std::function<void(Result<Empty>)>;
+
+// The sign-up response. `Result<WhiteLabelSession>` because that is the sketched signature,
+// and the token in it is **empty**: sign-up creates the account and returns the white-label
+// user, but no session token - the caller logs in afterwards. The type is reused rather than
+// inventing a second one for a result that carries nothing.
+using SignUpCallback = std::function<void(Result<WhiteLabelSession>)>;
 
 namespace auth {
 
@@ -104,6 +137,83 @@ RequestId StartGuestSession(Client& ll, SessionCallback on_done);
 
 RequestId StartGuestSession(Client& ll, const GuestSessionInputs& inputs,
                             SessionCallback on_done);
+
+// POST /white-label-login/login, then POST /game/v2/session/white-label
+//
+// Logs in a white-label player and stores the resulting session on the client.
+//
+// **Two requests, one call.** The login endpoint returns a white-label token that the game
+// API does not accept; it has to be exchanged for a session token. Making the adopter do
+// that by hand is how the other SDKs leak their internals, so the one-call form does both.
+// `RequestWhiteLabelToken` and `StartWhiteLabelSession` below are the two halves, for a game
+// that keeps its own white-label session across launches.
+//
+// **The white-label token never becomes the session token.** It is passed to the exchange
+// and dropped; only the exchange answer is stored.
+//
+// Returns the id of the login request. The exchange is a second request with its own id, and
+// it only exists once the login succeeds.
+RequestId LogInWhiteLabel(Client& ll, const WhiteLabelCredentials& credentials,
+                          SessionCallback on_done);
+
+// POST /white-label-login/login
+//
+// The first half of `LogInWhiteLabel`, on its own: authenticates the white-label user and
+// hands back the white-label token, without exchanging it.
+//
+// **The token is not a session token and is not stored.** A caller that wants a session
+// passes it to `StartWhiteLabelSession`.
+RequestId RequestWhiteLabelToken(Client& ll, const WhiteLabelCredentials& credentials,
+                                 WhiteLabelCallback on_done);
+
+// POST /game/v2/session/white-label
+//
+// The second half of `LogInWhiteLabel`, on its own: exchanges a white-label token for a
+// session and stores it on the client.
+//
+// **The credentials are needed as well as the token**, because the exchange identifies the
+// white-label user by login as well as by token.
+RequestId StartWhiteLabelSession(Client& ll, const WhiteLabelCredentials& credentials,
+                                 const std::string& white_label_token,
+                                 SessionCallback on_done);
+
+// POST /white-label-login/sign-up
+//
+// Creates a white-label account. **Does not log in**: the endpoint issues no session token,
+// so the caller follows with `LogInWhiteLabel`.
+//
+// **A login that is already registered is a failure, not a success.** The backend answers
+// `204 No Content` rather than an error, so the SDK turns that into an `ErrorCode::Http`
+// failure with status 204 - otherwise the caller would be told the account was created when
+// it was not.
+RequestId SignUpWhiteLabel(Client& ll, const WhiteLabelCredentials& credentials,
+                           SignUpCallback on_done);
+
+// POST /game/session/steam
+//
+// Starts a session from a Steam auth session ticket and stores it on the client.
+//
+// **The SDK takes a ticket; it does not obtain one** (D6). Getting the ticket means linking
+// Steamworks and running Steam, which is the host job - the SDK has no provider interface
+// and no opinion about where the string came from. `examples/steam_auth.cpp` shows
+// the host side.
+//
+// **No refresh token is issued on this path**, so `Session::refresh_token` is empty and there
+// is nothing to refresh with. A game that needs a long-lived session re-authenticates with a
+// fresh ticket.
+//
+// Returns the id the executor assigned. The callback fires on the thread that calls
+// `Client::Update()` (D5).
+RequestId StartSteamSession(Client& ll, const std::string& steam_ticket,
+                            SessionCallback on_done);
+
+// The same, for a game with more than one Steam app ID configured.
+//
+// **`steam_app_id` is optional on the wire and only needed in that case**, which is why it is
+// an overload rather than a field on an inputs struct: the common call has nothing to say
+// about it.
+RequestId StartSteamSession(Client& ll, const std::string& steam_ticket,
+                            const std::string& steam_app_id, SessionCallback on_done);
 
 // Installs the recovery hook on this client (T18).
 //

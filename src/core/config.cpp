@@ -157,7 +157,7 @@ Error ValidateConfig(const Config& config)
         return Invalid("domain_key is required: the base URL is derived from it");
     }
 
-    if (config.game_key.empty() && config.game_api_key.empty()) {
+    if (config.game_api_key.empty() && config.game_api_key.empty()) {
         return Invalid("one of game_key (guest/white label) or game_api_key (Steam) is required");
     }
 
