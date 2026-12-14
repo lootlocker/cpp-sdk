@@ -212,6 +212,16 @@ if(TARGET LootLocker::auth)
     target_link_libraries(test_session_recovery PRIVATE LootLocker::auth lootlocker_compile_options)
     target_include_directories(test_session_recovery PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
     add_test(NAME session_recovery COMMAND test_session_recovery)
+
+    # White label auth (T15). The two-step flow: the white-label token, then the exchange.
+    add_executable(test_white_label test_white_label.cpp)
+    target_link_libraries(test_white_label PRIVATE LootLocker::auth lootlocker_compile_options)
+    add_test(NAME white_label COMMAND test_white_label)
+
+    # Steam auth (T16).
+    add_executable(test_steam test_steam.cpp)
+    target_link_libraries(test_steam PRIVATE LootLocker::auth lootlocker_compile_options)
+    add_test(NAME steam COMMAND test_steam)
 endif()
 
 # Broadcasts (T17). Links the broadcasts module, so it exercises the real module target -
