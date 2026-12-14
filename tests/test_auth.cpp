@@ -491,17 +491,17 @@ void TestWrongTypeMessage()
 // `Config` holds a `weak_ptr`, so a temporary expires before the client is constructed and
 // the SDK silently falls back to the default file - which would make this test pass for the
 // wrong reason.
-// **A fresh guest start is a fresh account** (T9h).
+// **A staged identifier is adopted by the first start of the next run** (T9h).
 //
-// The staging slot used to be read back on the next start, so a restart reused the previous
-// identifier. That made the slot do two jobs - crash recovery and "reuse on next start" - and
-// the second one is unsafe: under two overlapping starts the slot still holds the first
-// call's value when the second resolves, so both send the same identifier and the second
-// player is created as the first.
+// The slot exists for crash recovery: a process that died between sending and receiving
+// leaves the identifier staged, and the next run adopts it rather than orphaning the account
+// the server created. That is the one case where a start with no identifier does not create a
+// new account.
 //
-// A game that wants to continue as a known player restores it and passes the identifier
-// explicitly, which is what `Player`-based recovery does.
-void TestFreshGuestStartIsAFreshAccount()
+// **Only the first start adopts it.** A second start in the same client instance generates a
+// fresh identifier, because the slot looks identical whether a previous run was interrupted
+// or a request is in flight right now - and only the client knows which.
+void TestStagedIdentifierIsAdoptedByTheNextRun()
 {
     TempFile file("reuse");
 
@@ -524,6 +524,9 @@ void TestFreshGuestStartIsAFreshAccount()
             first_identifier = FieldFromBody(sent->body, "player_identifier");
         }
         CHECK(!first_identifier.empty());
+
+        // **The response never arrives**, as if the process died here. The slot still holds
+        // the identifier, which is what the next run recovers.
     }
 
     // A new client, as if the game restarted, reading the same file.
@@ -541,9 +544,44 @@ void TestFreshGuestStartIsAFreshAccount()
         const IHttpTransport::Request* sent = f.Sent();
         CHECK(sent != nullptr);
         if (sent != nullptr) {
-            CHECK(FieldFromBody(sent->body, "player_identifier") != first_identifier);
+            CHECK_EQ(FieldFromBody(sent->body, "player_identifier"), first_identifier);
         }
     }
+}
+
+// **A second start in the same run does not adopt the slot.** It looks identical to an
+// interrupted run, and only the client can tell them apart.
+void TestSecondStartInTheSameRunDoesNotAdoptTheSlot()
+{
+    TempFile file("second");
+
+    std::shared_ptr<lootlocker::FileStateWriter> writer =
+        std::make_shared<lootlocker::FileStateWriter>(file.path);
+
+    Config config = MakeConfig();
+    config.state_writer = writer;
+
+    Fixture f(config);
+
+    lootlocker::auth::StartGuestSession(*f.client, [](Result<Session>) {});
+    f.client->Update();
+    lootlocker::auth::StartGuestSession(*f.client, [](Result<Session>) {});
+    f.client->Update();
+
+    const std::deque<IHttpTransport::TransferId>& order = f.transport->Order();
+    CHECK_EQ_INT(static_cast<long long>(order.size()), 2);
+    if (order.size() != 2) {
+        return;
+    }
+
+    const std::string first =
+        FieldFromBody(f.transport->FindRequest(order[0])->body, "player_identifier");
+    const std::string second =
+        FieldFromBody(f.transport->FindRequest(order[1])->body, "player_identifier");
+
+    CHECK(!first.empty());
+    CHECK(!second.empty());
+    CHECK(first != second);
 }
 
 // **Two overlapping guest starts each keep their own identifier** (T9h).
@@ -709,13 +747,8 @@ void TestExplicitIdentifierWinsAndPersists()
         }
     }
 
-    // A second launch, with no explicit identifier: **a fresh account**, not the first one.
-    //
-    // This is the contract T9h settled. The staging slot is crash recovery, not a "reuse on
-    // next start" mechanism - reading it back made two overlapping starts send the same
-    // identifier, so the second player was created as the first. A game that wants to
-    // continue as a known player restores it and passes the identifier explicitly, which is
-    // what `Player`-based recovery does.
+    // A second launch, with no explicit identifier: **the staged one is adopted**, because
+    // the first run never confirmed a session - the slot is only cleared on success.
     std::shared_ptr<lootlocker::FileStateWriter> reopened =
         std::make_shared<lootlocker::FileStateWriter>(file.path);
 
@@ -729,7 +762,7 @@ void TestExplicitIdentifierWinsAndPersists()
     const IHttpTransport::Request* sent = f.Sent();
     CHECK(sent != nullptr);
     if (sent != nullptr) {
-        CHECK(FieldFromBody(sent->body, "player_identifier") != "chosen-by-the-game");
+        CHECK_EQ(FieldFromBody(sent->body, "player_identifier"), "chosen-by-the-game");
     }
 }
 
@@ -909,7 +942,8 @@ int main()
     TestWrongTypeMessage();
     TestSystemTimezoneIsNotSentAutomatically();
     TestInjectedProviderIsUsedWhenAsked();
-    TestFreshGuestStartIsAFreshAccount();
+    TestStagedIdentifierIsAdoptedByTheNextRun();
+    TestSecondStartInTheSameRunDoesNotAdoptTheSlot();
     TestOverlappingGuestStartsKeepTheirOwnIdentifiers();
     TestStagingIdentifierIsConsumed();
     TestExplicitIdentifierWinsAndPersists();

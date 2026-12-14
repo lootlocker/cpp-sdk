@@ -83,6 +83,13 @@ struct Client::Impl {
     // never authenticated: there is no session to recover.
     std::function<bool(const std::string&, std::function<void(bool)>)> recovery_hook;
 
+    // Whether this client has already claimed the guest crash-recovery slot.
+    //
+    // **Per client instance, not per process.** A new `Client` is a new run as far as the
+    // slot is concerned: it is the first thing to look at the file, so it is the one entitled
+    // to adopt whatever a previous run left there.
+    bool guest_recovery_claimed = false;
+
     // The writer to use, constructing the default on first call.
     std::shared_ptr<IStateWriter> ResolveStateWriter() const
     {
@@ -479,6 +486,15 @@ Optional<std::string> Client::GetGuestIdentifier(const std::string& player_ulid)
         return Optional<std::string>();
     }
     return record->guest_identifier;
+}
+
+bool Client::ClaimGuestRecoverySlot()
+{
+    if (m_impl->guest_recovery_claimed) {
+        return false;
+    }
+    m_impl->guest_recovery_claimed = true;
+    return true;
 }
 
 std::int64_t Client::GetServerTimeSeconds() const
