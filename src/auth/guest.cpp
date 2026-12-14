@@ -64,30 +64,46 @@ std::string GenerateGuestIdentifier()
     return std::string(buffer);
 }
 
-// The identifier to send: the caller's, else a new one.
+// The identifier to send: the caller's, else a recovered one, else a new one.
 //
-// **The staging slot is not consulted here** (T9h). It exists for crash recovery - a value
-// written before the request so a crash between sending and receiving does not orphan the
-// account the server just created - and reading it back here made it do a second job it
-// cannot do safely: "reuse the identifier on the next start". Under two overlapping starts
-// the slot still holds the first call's value when the second resolves, so both would send
-// the same identifier and the second player would be created as the first.
+// **The staging slot is consulted exactly once per client instance** (T9h). It exists for
+// crash recovery: a value written before the request, so a process that dies between sending
+// and receiving does not orphan the account the server just created. On the next run the slot
+// still holds that identifier, and the first guest start adopts it.
+//
+// **Only the first start may adopt it.** Reading the slot on every start made it do a second
+// job it cannot do safely: under two overlapping starts the slot still holds the first call's
+// value when the second resolves, so both would send the same identifier and the second
+// player would be created as the first. `ClaimGuestRecoverySlot` is what distinguishes "a
+// previous run was interrupted" from "a request is in flight right now" - the slot looks
+// identical in both cases, and only the client knows which it is.
 //
 // **Reuse across restarts comes from the player's record, not from this slot.** A game that
 // wants to continue as a known player restores it and passes `guest_identifier` explicitly,
 // which is what `Player`-based recovery already does. A fresh guest start is a fresh account,
 // which is the correct reading of "start a guest session".
-//
-// **Whatever is chosen is persisted before the request is sent**, so a crash does not lose it.
 std::string ResolveGuestIdentifier(Client& ll, const GuestSessionInputs& inputs)
 {
     std::shared_ptr<IStateWriter> writer = ll.GetStateWriter().lock();
+
+    // Claimed before anything else, so a caller-supplied identifier also marks the slot as
+    // spoken for - a later no-argument start must not adopt it.
+    const bool may_recover = ll.ClaimGuestRecoverySlot();
 
     if (inputs.guest_identifier.has_value() && !inputs.guest_identifier->empty()) {
         if (writer) {
             writer->SetString(kGuestIdentifierKey, *inputs.guest_identifier);
         }
         return *inputs.guest_identifier;
+    }
+
+    // **A non-empty slot on the first start means the previous run was interrupted.** The
+    // slot is cleared on success, so anything still there was never confirmed.
+    if (may_recover && writer) {
+        std::string staged;
+        if (writer->GetString(kGuestIdentifierKey, staged) && !staged.empty()) {
+            return staged;
+        }
     }
 
     const std::string generated = GenerateGuestIdentifier();

@@ -231,6 +231,19 @@ public:
     // survives `EndSession`, which is what makes that possible.
     Optional<std::string> GetGuestIdentifier(const std::string& player_ulid) const;
 
+    // Claims the guest crash-recovery slot for this client instance, returning true the first
+    // time and false afterwards.
+    //
+    // **The slot looks identical whether a previous run was interrupted or a request is in
+    // flight right now**, and only the client knows which. A process that died between
+    // sending and receiving leaves the identifier staged; a process with a request in flight
+    // has also staged it. The first guest start of a client instance is the only one that can
+    // be the former, so it is the only one allowed to adopt the value.
+    //
+    // **Not for adopters.** It is public because the auth module has to reach it and `src/`
+    // is not on an adopter's include path (D18), the same reason `SetSessionRecoveryHook` is.
+    bool ClaimGuestRecoverySlot();
+
     // The server's time as of the most recent response, in UTC epoch seconds.
     //
     // **The server's clock, not the local one.** `last_active_at` comes from a response's

@@ -7,6 +7,13 @@
 // who loses their identifier silently becomes a new account with no inventory, so the SDK
 // persists it (D8) and sends it back on the next launch.
 //
+// **"Reuses" means the identifier is kept, not that a fresh start adopts it.** A guest start
+// with no identifier creates a new account; continuity comes from restoring the player and
+// passing its identifier explicitly, which is what `Player`-based recovery does. The one
+// exception is crash recovery: if a previous run died between sending and receiving, the
+// first start of the next run adopts the staged identifier rather than orphaning the account
+// the server created.
+//
 // The identifier is generated here rather than by the caller, because a caller that has to
 // invent one will invent a different one on the next launch.
 
@@ -66,8 +73,14 @@ struct SessionOptionals {
 // statement from "set to empty" - the same distinction `Config::send_timezone` exists to
 // preserve.
 struct GuestSessionInputs {
-    // The guest identifier to use. Unset means "use the persisted one, or generate a new
-    // one", which is what almost every caller wants.
+    // The guest identifier to use. Unset means "generate a new one", which is what almost
+    // every caller wants for a fresh account.
+    //
+    // **Unset does not mean "continue as the previous player".** A guest start with no
+    // identifier creates a new account. To continue as a known player, restore it and pass
+    // its identifier here - which is what `Player`-based recovery does. The one exception is
+    // crash recovery: if a previous run died between sending and receiving, the first start
+    // of the next run adopts the staged identifier rather than orphaning the account.
     //
     // **Not part of `optionals`.** The backend's `optionals` object does not contain it, and
     // muddling the two would make the SDK's shape disagree with the wire's.
@@ -122,10 +135,14 @@ namespace auth {
 // Starts a guest session and stores it on the client, so subsequent requests carry
 // `x-session-token` and `Client::GetSession()` returns it.
 //
-// **The identifier is resolved in this order:** `inputs.guest_identifier` if set, then the
-// one persisted by a previous session, then a newly generated one. Whatever is chosen is
-// persisted before the request is sent, so a crash between sending and receiving does not
-// lose it and orphan the account.
+// **The identifier is resolved in this order:** `inputs.guest_identifier` if set, then a
+// staged identifier from an interrupted previous run (first start of a client instance only),
+// then a newly generated one. Whatever is chosen is persisted before the request is sent, so
+// a crash between sending and receiving does not lose it and orphan the account.
+//
+// **A start with no identifier creates a new account.** It does not continue as the previous
+// player - that requires restoring the player and passing its identifier, which is what
+// `Player`-based recovery does. The staged-identifier case is crash recovery, not continuity.
 //
 // **The session token is never sent on this request.** An authentication request is not an
 // authenticated request, so attaching a token to it is wrong by definition - and a stale
