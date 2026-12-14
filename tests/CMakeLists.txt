@@ -5,6 +5,9 @@
 
 
 add_executable(test_version test_version.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_version ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_version PRIVATE LootLocker::core lootlocker_compile_options)
 # The expected version comes from CMake, not from the generated header, so a stale header
 # fails the test instead of agreeing with itself.
@@ -21,9 +24,14 @@ add_test(NAME version COMMAND test_version)
 # start with `STATUS_DLL_NOT_FOUND` (0xc0000135), which surfaces as a modal "libcurl-x64.dll
 # was not found" dialog per test rather than as a test failure.
 #
-# Attached to `test_version` because it is the first target declared, and a POST_BUILD hook
-# runs once per build of that target - which is enough to keep the directory populated. The
-# library's own hook handles the build root.
+# **A shared target every test depends on, not a hook on one of them.** Attaching the copy to
+# `test_version` meant `cmake --build build --target test_auth` never ran it - CMake does not
+# make the other tests depend on `test_version` - so the common IDE workflow of building one
+# target still produced a binary that could not start.
+#
+# **`$<TARGET_FILE_DIR:...>`, not `${CMAKE_CURRENT_BINARY_DIR}`.** On a multi-config generator
+# the executable lands in `tests/Debug/`, not `tests/`, so a configure-time path puts the DLL
+# one directory too high and Windows still cannot find it.
 if(LOOTLOCKER_WITH_CURL AND CURL_FOUND AND WIN32)
     get_target_property(curl_imported_location CURL::libcurl IMPORTED_IMPLIB)
     if(NOT curl_imported_location)
@@ -37,38 +45,67 @@ if(LOOTLOCKER_WITH_CURL AND CURL_FOUND AND WIN32)
         get_filename_component(curl_lib_dir "${curl_imported_location}" DIRECTORY)
         file(GLOB curl_runtime_dlls "${curl_lib_dir}/libcurl*.dll")
 
-        foreach(dll IN LISTS curl_runtime_dlls)
-            get_filename_component(dll_name "${dll}" NAME)
-            add_custom_command(TARGET test_version POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${dll}" "${CMAKE_CURRENT_BINARY_DIR}"
-                COMMENT "Copying ${dll_name} next to the test executables"
+        if(curl_runtime_dlls)
+            # A custom target with no output, so it always runs. `test_version` is the anchor
+            # only because it is declared first; every test below depends on this target, so
+            # building any one of them copies the DLL.
+            add_custom_target(copy_curl_runtime ALL
+                COMMENT "Copying the curl runtime DLL next to the test executables"
                 VERBATIM)
-        endforeach()
+
+            foreach(dll IN LISTS curl_runtime_dlls)
+                get_filename_component(dll_name "${dll}" NAME)
+                add_custom_command(TARGET copy_curl_runtime POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${dll}" "$<TARGET_FILE_DIR:test_version>"
+                    COMMENT "Copying ${dll_name}"
+                    VERBATIM)
+            endforeach()
+
+            set(LOOTLOCKER_TEST_DLL_DEP copy_curl_runtime)
+        endif()
     endif()
 endif()
 
 add_executable(test_result test_result.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_result ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_result PRIVATE LootLocker::core lootlocker_compile_options)
 add_test(NAME result COMMAND test_result)
 
 add_executable(test_config test_config.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_config ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_config PRIVATE LootLocker::core lootlocker_compile_options)
 add_test(NAME config COMMAND test_config)
 
 add_executable(test_timezone test_timezone.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_timezone ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_timezone PRIVATE LootLocker::core lootlocker_compile_options)
 add_test(NAME timezone COMMAND test_timezone)
 
 add_executable(test_transport test_transport.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_transport ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_transport PRIVATE LootLocker::core lootlocker_compile_options)
 add_test(NAME transport COMMAND test_transport)
 
 add_executable(test_config_obfuscation test_config_obfuscation.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_config_obfuscation ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_config_obfuscation PRIVATE LootLocker::core lootlocker_compile_options)
 add_test(NAME config_obfuscation COMMAND test_config_obfuscation)
 
 add_executable(test_text test_text.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_text ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_text PRIVATE LootLocker::core lootlocker_compile_options)
 # core::text is internal, so src/ is not on the adopter's include path. A test that
 # exercises it has to reach in deliberately.
@@ -76,6 +113,9 @@ target_include_directories(test_text PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME text COMMAND test_text)
 
 add_executable(test_log test_log.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_log ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_log PRIVATE LootLocker::core lootlocker_compile_options)
 add_test(NAME log COMMAND test_log)
 
@@ -85,12 +125,18 @@ add_test(NAME log COMMAND test_log)
 # `src/core` is on the include path because the executor is internal (D18): an adopter
 # cannot reach it, and a test that exercises it has to reach in deliberately.
 add_executable(test_executor test_executor.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_executor ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_executor PRIVATE LootLocker::core lootlocker_compile_options)
 target_include_directories(test_executor PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME executor COMMAND test_executor)
 
 # The rate limiter (T11a). Driven by a fake clock, so nothing sleeps.
 add_executable(test_rate_limiter test_rate_limiter.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_rate_limiter ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_rate_limiter PRIVATE LootLocker::core lootlocker_compile_options)
 target_include_directories(test_rate_limiter PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME rate_limiter COMMAND test_rate_limiter)
@@ -98,6 +144,9 @@ add_test(NAME rate_limiter COMMAND test_rate_limiter)
 # The JSON layer (T13b). `src/core` is on the include path because `ParseJson` is internal
 # (D18) - an adopter sees only `JsonValue`.
 add_executable(test_json test_json.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_json ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_json PRIVATE LootLocker::core lootlocker_compile_options)
 target_include_directories(test_json PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME json COMMAND test_json)
@@ -106,6 +155,9 @@ add_test(NAME json COMMAND test_json)
 # definition type and `Send<Definition>()` are internal (D18) - an adopter reaches them
 # through a module's typed wrapper, not directly.
 add_executable(test_definition test_definition.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_definition ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_definition PRIVATE LootLocker::core lootlocker_compile_options)
 target_include_directories(test_definition PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME definition COMMAND test_definition)
@@ -114,6 +166,9 @@ add_test(NAME definition COMMAND test_definition)
 # for the store-follows-the-writer test, which reaches the store because that is what actually
 # persists a session.
 add_executable(test_state_writer test_state_writer.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_state_writer ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_state_writer PRIVATE LootLocker::core lootlocker_compile_options)
 target_include_directories(test_state_writer PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME state_writer COMMAND test_state_writer)
@@ -121,6 +176,9 @@ add_test(NAME state_writer COMMAND test_state_writer)
 # The per-player state store (T12b). `src/core` is on the include path because the store is
 # internal (D18) - an adopter reaches it through `Client`.
 add_executable(test_player_store test_player_store.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_player_store ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_player_store PRIVATE LootLocker::core lootlocker_compile_options)
 target_include_directories(test_player_store PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME player_store COMMAND test_player_store)
@@ -128,6 +186,9 @@ add_test(NAME player_store COMMAND test_player_store)
 # Session validity (T14a). `src/core` is on the include path because the check is internal
 # (D18) - an adopter reaches it through `Player::CheckSession()`.
 add_executable(test_session_validity test_session_validity.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_session_validity ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_session_validity PRIVATE LootLocker::core lootlocker_compile_options)
 target_include_directories(test_session_validity PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME session_validity COMMAND test_session_validity)
@@ -136,12 +197,18 @@ add_test(NAME session_validity COMMAND test_session_validity)
 # than reaching into `core` directly.
 if(TARGET LootLocker::auth)
     add_executable(test_auth test_auth.cpp)
+    if(LOOTLOCKER_TEST_DLL_DEP)
+        add_dependencies(test_auth ${LOOTLOCKER_TEST_DLL_DEP})
+    endif()
     target_link_libraries(test_auth PRIVATE LootLocker::auth lootlocker_compile_options)
     add_test(NAME auth COMMAND test_auth)
 
     # End session and session recovery (T18). Links the auth module because recovery is
     # installed by it, and reaches into `core` for the definition layer the probe uses.
     add_executable(test_session_recovery test_session_recovery.cpp)
+    if(LOOTLOCKER_TEST_DLL_DEP)
+        add_dependencies(test_session_recovery ${LOOTLOCKER_TEST_DLL_DEP})
+    endif()
     target_link_libraries(test_session_recovery PRIVATE LootLocker::auth lootlocker_compile_options)
     target_include_directories(test_session_recovery PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
     add_test(NAME session_recovery COMMAND test_session_recovery)
@@ -155,6 +222,9 @@ endif()
 # ws2_32 on Windows. The curl half is compiled only when curl was built in; the injection
 # half always runs.
 add_executable(test_transport_e2e test_transport_e2e.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_transport_e2e ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
 target_link_libraries(test_transport_e2e PRIVATE LootLocker::core lootlocker_compile_options)
 target_include_directories(test_transport_e2e PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 
