@@ -240,6 +240,13 @@ public:
     // has also staged it. The first guest start of a client instance is the only one that can
     // be the former, so it is the only one allowed to adopt the value.
     //
+    // **The claim is per client, and the slot is per writer.** Two clients sharing one
+    // `IStateWriter` would each claim their first start, and the second would adopt the
+    // first's in-flight identifier. That configuration is already unsupported for a stronger
+    // reason - `PlayerStore` keeps the player list in memory and rewrites the whole metadata
+    // record, so two clients on one writer clobber each other's players regardless. See
+    // `Config::state_writer`.
+    //
     // **Not for adopters.** It is public because the auth module has to reach it and `src/`
     // is not on an adopter's include path (D18), the same reason `SetSessionRecoveryHook` is.
     bool ClaimGuestRecoverySlot();

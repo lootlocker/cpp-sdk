@@ -3,16 +3,20 @@
 // Guest authentication (D16, T14).
 //
 // A guest session is the MVP's primary auth path: no credentials, no platform, just an
-// identifier the SDK generates once and reuses. **The reuse is the whole point** - a guest
+// identifier the SDK generates and persists. **The persistence is the whole point** - a guest
 // who loses their identifier silently becomes a new account with no inventory, so the SDK
-// persists it (D8) and sends it back on the next launch.
+// stores it (D8).
 //
-// **"Reuses" means the identifier is kept, not that a fresh start adopts it.** A guest start
-// with no identifier creates a new account; continuity comes from restoring the player and
-// passing its identifier explicitly, which is what `Player`-based recovery does. The one
-// exception is crash recovery: if a previous run died between sending and receiving, the
-// first start of the next run adopts the staged identifier rather than orphaning the account
-// the server created.
+// **A start with no identifier creates a new account.** It does not continue as the previous
+// player. Continuity comes from restoring the player and passing its identifier explicitly,
+// which is what `Player`-based recovery does - the identifier is in the player's record, and
+// the record is what survives a restart.
+//
+// **The one exception is crash recovery.** If a previous run died between sending and
+// receiving, the identifier it staged is still on disk, and the first start of the next run
+// adopts it rather than orphaning the account the server created. That is recovery of an
+// interrupted request, not continuity: it happens once, and only for a run that never
+// confirmed a session.
 //
 // The identifier is generated here rather than by the caller, because a caller that has to
 // invent one will invent a different one on the next launch.

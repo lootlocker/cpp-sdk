@@ -102,6 +102,11 @@ struct Config {
 
     // Optional overrides. Empty means "use the SDK default".
     std::weak_ptr<Logger>         logger;            // default writes to stderr
+
+    // **One writer per client.** The SDK keeps the player list in memory and rewrites the
+    // whole metadata record on every save, so two clients sharing a writer clobber each
+    // other's players - and the guest crash-recovery slot is shared for the same reason. Two
+    // clients in one process are legal (D20), but they need two writers.
     std::weak_ptr<IStateWriter>    state_writer;      // default is FileStateWriter
     std::weak_ptr<IHttpTransport> transport;         // default is the libcurl one
 
