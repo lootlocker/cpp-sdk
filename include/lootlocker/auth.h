@@ -105,19 +105,16 @@ RequestId StartGuestSession(Client& ll, SessionCallback on_done);
 RequestId StartGuestSession(Client& ll, const GuestSessionInputs& inputs,
                             SessionCallback on_done);
 
-// Enables automatic session recovery for this client (T18).
+// Installs the recovery hook on this client (T18).
 //
-// **Call it once at startup if you restore sessions without authenticating first.** Recovery
-// needs to know how to re-authenticate, which is this module's knowledge - and `core` must not
-// depend on `auth` (D17), so the client cannot install it itself. Every auth entry point
-// (`StartGuestSession`, and the white-label and Steam calls as they land) installs it, so a
-// game that authenticates needs nothing.
+// **Recovery is on by default**, so a game that authenticates needs nothing: every auth entry
+// point installs the hook. This call exists for the restore-only flow - after a restart the
+// common path is `LoadPlayerStorage()` then `RestoreSession()` then a player-scoped request,
+// with no fresh authentication, so nothing would have installed it. `core` cannot reach `auth`
+// to install it itself (D17), and a new process starts with no hook.
 //
-// **The restore-only flow does need it.** After a restart the common path is
-// `LoadPlayerStorage()` then `RestoreSession()` then a player-scoped request - no fresh
-// authentication, so nothing would have installed the hook and the first 401 would be
-// delivered instead of recovered. That is exactly the case the feature exists for, so it is
-// worth the one call.
+// **Turning recovery off is `Config::recover_rejected_sessions = false`**, not the absence of
+// this call. The flag is the adopter's permission; this is the mechanism.
 //
 // Idempotent and cheap: it assigns one `std::function`.
 void EnableSessionRecovery(Client& ll);

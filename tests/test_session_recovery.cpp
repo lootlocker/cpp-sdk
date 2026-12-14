@@ -558,6 +558,69 @@ void TestRestoredSessionRecovers()
     CHECK(f.Sent(2)->url.find("/game/v2/session/guest") != std::string::npos);
 }
 
+// **`recover_rejected_sessions = false` delivers the 401 instead of recovering.** The flag is
+// the adopter's permission, and a game that wants to handle an expired session itself gets
+// exactly that.
+void TestRecoveryCanBeTurnedOff()
+{
+    Config config = MakeConfig();
+    config.recover_rejected_sessions = false;
+
+    Fixture f(config, "optout");
+    EstablishSession(f);
+
+    bool called = false;
+    ErrorCode code = ErrorCode::None;
+    lootlocker::core::Send<ProbeDef>(*f.client, ProbeDef::Request(),
+                                     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                                     [&](Result<ProbeDef::Response> r) {
+                                         called = true;
+                                         code   = r.Error().code;
+                                     });
+    f.client->Update();
+
+    f.Complete(1, 401, R"({"message":"expired"})");
+    f.client->Update();
+    f.client->Update();
+
+    // Delivered, with no recovery attempt: two requests total.
+    CHECK(called);
+    CHECK(code != ErrorCode::None);
+    CHECK(f.SentCount() == 2);
+}
+
+// **A player with no recovery capability is not recovered, even with the flag on.** The hook
+// is per player: a platform-authenticated player has no guest identifier, so there is nothing
+// to re-authenticate with and the 401 is delivered rather than attempted.
+void TestPlayerWithoutCapabilityIsNotRecovered()
+{
+    Fixture f(MakeConfig(), "nocapability");
+    lootlocker::auth::EnableSessionRecovery(*f.client);
+
+    // A session with no guest identifier, as a platform auth path would leave it.
+    lootlocker::Session session;
+    session.session_token = "tok-abc";
+    session.player_ulid   = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    f.client->SetSession(session);
+
+    bool called = false;
+    lootlocker::core::Send<ProbeDef>(*f.client, ProbeDef::Request(),
+                                     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                                     [&](Result<ProbeDef::Response> r) {
+                                         called = true;
+                                         CHECK(!r.Ok());
+                                     });
+    f.client->Update();
+
+    f.Complete(0, 401, R"({"message":"expired"})");
+    f.client->Update();
+    f.client->Update();
+
+    // Delivered, with no recovery attempt: one request total.
+    CHECK(called);
+    CHECK(f.SentCount() == 1);
+}
+
 } // namespace
 
 int main()
@@ -573,5 +636,7 @@ int main()
     TestFailedRecoveryDoesNotResend();
     TestEndSessionWithFalseSuccessKeepsTheSession();
     TestRestoredSessionRecovers();
+    TestRecoveryCanBeTurnedOff();
+    TestPlayerWithoutCapabilityIsNotRecovered();
     return testing::Report();
 }

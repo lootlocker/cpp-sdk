@@ -127,6 +127,25 @@ struct Config {
     // and it is none" indistinguishable.
     bool send_timezone = true;
 
+    // Whether the SDK recovers a rejected session automatically (T18).
+    //
+    // **On by default, because a game that links `auth` and restores a session almost always
+    // wants it** - that is the whole point of the feature, and a forgotten opt-in fails
+    // silently: the first 401 is delivered as an error instead of being handled, and nothing
+    // tells the developer they missed a call.
+    //
+    // **Off is a real choice, not a formality.** Re-authenticating on a 401 creates a new
+    // session, which the backend may treat as a new login event - extending a ban check,
+    // firing analytics, or silently re-authenticating a player who was deliberately kicked. A
+    // game that wants to handle an expired session itself (show "your session ended", prompt
+    // for credentials, refuse to re-auth) sets this false and gets the 401 delivered.
+    //
+    // **It only ever applies to a player that can actually recover.** The hook is consulted
+    // per player, and a player with no refresh token and no persisted identifier - a platform
+    // auth path with no recovery capability - is not recovered even with this true. The flag
+    // is permission, not a promise.
+    bool recover_rejected_sessions = true;
+
     QueueConfig     queue;
     RateLimitConfig rate_limit;
 
