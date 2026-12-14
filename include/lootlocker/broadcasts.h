@@ -48,20 +48,57 @@ struct BroadcastLocalization {
     std::map<std::string, std::string> extra;
 };
 
+// One game a broadcast is published to.
+//
+// **A broadcast can span several games**, which is why the response carries a list rather
+// than a single id. `game_name` on `Broadcast` is the game the request was made for; this is
+// the full set.
+struct BroadcastGame {
+    std::uint64_t id = 0;
+    std::string   name;
+};
+
+// When and where a broadcast is published.
+//
+// **Modelled rather than dropped.** The response carries it, and an adopter inspecting a
+// broadcast needs to know whether it is live, scheduled or expired - which is exactly what
+// these fields answer. Ignoring them would make the typed result silently lossy.
+struct BroadcastPublicationSettings {
+    // RFC3339, or empty when the broadcast has no bound on that side.
+    std::string start;
+    std::string end;
+
+    // The timezone the start and end are expressed in.
+    std::string tz;
+};
+
 struct Broadcast {
     std::string id;
     std::string name;
     std::string game_name;
 
-    // Empty when the broadcast has no localisations. The backend marshals a nil Go slice as
-    // `null`, so an absent key, an explicit `null` and an empty array all mean the same
-    // thing here - and treating `null` as a decode error would fail a legitimate response.
+    // The games this broadcast is published to.
+    std::vector<BroadcastGame> games;
+
+    // When and where it is published.
+    std::vector<BroadcastPublicationSettings> publication_settings;
+
+    // Empty when the broadcast has no localisations.
+    //
+    // **An absent key is a decode error, not an empty list.** The backend always sends
+    // `languages` - it is a non-pointer field on `BroadcastData` - so a response without it
+    // is a contract change rather than a broadcast with nothing to say. An explicit `null`
+    // and an empty array both decode to an empty list, because a nil Go slice marshals as
+    // `null` and that is a legitimate "no localisations".
     std::vector<BroadcastLocalization> languages;
 };
 
 // Decoders (D27). Declared here so the definition's decoder can find them by ADL, the same
 // way `session.h` declares the session's.
 Result<Empty> from_json(const JsonValue& j, BroadcastLocalization& out);
+Result<Empty> from_json(const JsonValue& j, BroadcastGame& out);
+Result<Empty> from_json(const JsonValue& j, BroadcastPublicationSettings& out);
+Result<Empty> from_json(const JsonValue& j, Broadcast& out);
 Result<Empty> from_json(const JsonValue& j, Broadcast& out);
 
 namespace broadcasts {
