@@ -268,6 +268,26 @@ void TestReservedKeysAreLifted()
     CHECK_EQ(broadcasts[0].name, std::string("welcome-back"));
     CHECK_EQ(broadcasts[0].game_name, std::string("Test Game"));
 
+    // **`games` and `publication_settings` are decoded, not dropped.** The response carries
+    // them, and ignoring them made the typed result silently lossy - an adopter could not
+    // tell which games a broadcast reached, or whether it was live, scheduled or expired.
+    CHECK_EQ_INT(static_cast<long long>(broadcasts[0].games.size()), 1);
+    if (broadcasts[0].games.size() == 1) {
+        CHECK_EQ_INT(static_cast<long long>(broadcasts[0].games[0].id), 1234);
+        CHECK_EQ(broadcasts[0].games[0].name, std::string("Test Game"));
+    }
+
+    CHECK_EQ_INT(static_cast<long long>(broadcasts[0].publication_settings.size()), 1);
+    if (broadcasts[0].publication_settings.size() == 1) {
+        const lootlocker::BroadcastPublicationSettings& setting =
+            broadcasts[0].publication_settings[0];
+        CHECK_EQ(setting.start, std::string("2026-01-01T00:00:00Z"));
+        // **`null` end means unbounded**, which is a legitimate state rather than a decode
+        // error - the broadcast runs until it is stopped.
+        CHECK(setting.end.empty());
+        CHECK_EQ(setting.tz, std::string("Europe/Stockholm"));
+    }
+
     CHECK_EQ_INT(static_cast<long long>(broadcasts[0].languages.size()), 1);
     if (broadcasts[0].languages.size() != 1) {
         return;

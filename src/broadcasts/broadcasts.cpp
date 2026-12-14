@@ -115,6 +115,87 @@ Result<Empty> from_json(const JsonValue& j, Broadcast& out)
         out.languages.push_back(std::move(localization));
     }
 
+    // **`games` and `publication_settings` are decoded, not dropped.** The response carries
+    // them, and ignoring them made the typed result silently lossy: an adopter inspecting a
+    // broadcast could not tell whether it was live, scheduled or expired, or which games it
+    // reached. Both are optional, because a response that omits them is a broadcast with no
+    // publication data rather than a malformed one.
+    const JsonValue games = j["games"];
+    if (games.GetKind() != JsonValue::Kind::Invalid &&
+        games.GetKind() != JsonValue::Kind::Null) {
+        if (games.GetKind() != JsonValue::Kind::Array) {
+            return Result<Empty>::Fail(core::WrongFieldType("games", "array"));
+        }
+
+        out.games.clear();
+        out.games.reserve(games.Size());
+        for (std::size_t i = 0; i < games.Size(); ++i) {
+            BroadcastGame game;
+            Result<Empty> decoded = from_json(games.At(i), game);
+            if (!decoded.Ok()) {
+                return decoded;
+            }
+            out.games.push_back(std::move(game));
+        }
+    }
+
+    const JsonValue settings = j["publication_settings"];
+    if (settings.GetKind() != JsonValue::Kind::Invalid &&
+        settings.GetKind() != JsonValue::Kind::Null) {
+        if (settings.GetKind() != JsonValue::Kind::Array) {
+            return Result<Empty>::Fail(core::WrongFieldType("publication_settings", "array"));
+        }
+
+        out.publication_settings.clear();
+        out.publication_settings.reserve(settings.Size());
+        for (std::size_t i = 0; i < settings.Size(); ++i) {
+            BroadcastPublicationSettings setting;
+            Result<Empty> decoded = from_json(settings.At(i), setting);
+            if (!decoded.Ok()) {
+                return decoded;
+            }
+            out.publication_settings.push_back(std::move(setting));
+        }
+    }
+
+    return Result<Empty>::Ok(Empty());
+}
+
+Result<Empty> from_json(const JsonValue& j, BroadcastGame& out)
+{
+    if (j.GetKind() != JsonValue::Kind::Object) {
+        Error e;
+        e.code    = ErrorCode::MalformedResponse;
+        e.message = "a broadcast game is not an object";
+        return Result<Empty>::Fail(std::move(e));
+    }
+
+    Error error;
+    if (!core::ReadRequiredUInt64(j, "id", out.id, error) ||
+        !core::ReadRequiredString(j, "name", out.name, error)) {
+        return Result<Empty>::Fail(std::move(error));
+    }
+
+    return Result<Empty>::Ok(Empty());
+}
+
+Result<Empty> from_json(const JsonValue& j, BroadcastPublicationSettings& out)
+{
+    if (j.GetKind() != JsonValue::Kind::Object) {
+        Error e;
+        e.code    = ErrorCode::MalformedResponse;
+        e.message = "a publication setting is not an object";
+        return Result<Empty>::Fail(std::move(e));
+    }
+
+    Error error;
+    // Optional: a broadcast with no start or no end is unbounded on that side, which is a
+    // legitimate state rather than a malformed response.
+    if (!core::ReadOptionalString(j, "start", out.start, error) ||
+        !core::ReadOptionalString(j, "end", out.end, error) ||
+        !core::ReadOptionalString(j, "tz", out.tz, error)) {
+        return Result<Empty>::Fail(std::move(error));
+    }
     return Result<Empty>::Ok(Empty());
 }
 
