@@ -312,6 +312,74 @@ void TestGameScopedRejectionDoesNotFireExpired()
     CHECK_EQ_INT(static_cast<long long>(recorder.Count(EventType::SessionExpired)), 0);
 }
 
+// **A request that requires a session but was sent without a token does not fire
+// `SessionExpired`.** `requires_session` describes the endpoint; whether a token actually went
+// on the wire describes the attempt. A request made before the player has a session sends no
+// token, so a 401 on it is not an expired session - there was none to expire - and reporting
+// one would tell a game its session died when it never had one.
+//
+// **The distinction is invisible unless the request is sent before the session exists**, which
+// is why this test deliberately does not call `EstablishSession` first.
+void TestRejectionWithoutATokenDoesNotFireExpired()
+{
+    Fixture f(MakeConfig(), "notoken");
+
+    Recorder recorder;
+    Subscription sub = f.client->Events().Subscribe<SessionEvent>(
+        EventType::SessionExpired, [&recorder](const SessionEvent& e) { recorder(e); });
+
+    // No session for this player, so the executor attaches no token even though the definition
+    // requires one.
+    lootlocker::core::Send<ProbeDef>(*f.client, ProbeDef::Request(), kUlid,
+                                     [](Result<ProbeDef::Response>) {});
+    f.client->Update();
+
+    CHECK(f.SentCount() == 1);
+    CHECK(!f.Sent(0)->headers.Has("x-session-token"));
+
+    f.Complete(0, 401, R"({"message":"no session"})");
+    f.client->Update();
+    f.client->Update();
+
+    CHECK_EQ_INT(static_cast<long long>(recorder.Count(EventType::SessionExpired)), 0);
+}
+
+// **A client with no recovery hook delivers the rejection instead of calling through an empty
+// `std::function`.** A client that never linked the auth module has no hook, and calling an
+// empty `std::function` terminates the process - so the guard is the difference between "this
+// client cannot recover" and a crash.
+//
+// **The hook is cleared explicitly**, because the fixture's client is built with the auth
+// module linked and would otherwise have one installed.
+void TestNoRecoveryHookDeliversTheRejection()
+{
+    Fixture f(MakeConfig(), "nohook");
+
+    EstablishSession(f);
+
+    // **After the session, not before.** `StartGuestSession` installs the hook, so clearing it
+    // first would just be overwritten.
+    f.client->SetSessionRecoveryHook(nullptr);
+
+    bool called = false;
+    int  status = 0;
+    lootlocker::core::Send<ProbeDef>(*f.client, ProbeDef::Request(), kUlid,
+                                     [&](Result<ProbeDef::Response> r) {
+                                         called = true;
+                                         status = r.Error().status_code;
+                                     });
+    f.client->Update();
+
+    f.Complete(1, 401, R"({"message":"expired"})");
+    f.client->Update();
+    f.client->Update();
+
+    // Delivered, with the real status rather than a synthesized one, and no recovery attempt.
+    CHECK(called);
+    CHECK_EQ_INT(status, 401);
+    CHECK(f.SentCount() == 2);
+}
+
 // **Delivery happens from `Update()`, never synchronously from inside a request** (D5). A
 // handler that ran inline would be a re-entrancy bug that only appears for the caller whose
 // request happened to trigger the event.
@@ -636,6 +704,45 @@ void TestHandlerCanUnsubscribeItself()
     CHECK_EQ_INT(calls, 1);
 }
 
+// **A handler that submits a request makes the client busy, so `Update()` reports it.**
+//
+// The executor's answer is taken before `Dispatch()` runs, so a handler that reacts to an
+// event by submitting work would leave that work queued while `Update()` returned `false` -
+// and a game that drives `Update()` in a loop until it returns `false` would never tick again.
+// Reacting to `SessionExpired` by re-authenticating is exactly that shape, which is why the
+// answer is re-read after the dispatch.
+void TestHandlerSubmittingDuringDispatchKeepsClientBusy()
+{
+    Fixture f(MakeConfig(), "busy");
+
+    bool submitted = false;
+    Subscription sub = f.client->Events().Subscribe<SessionEvent>(
+        EventType::SessionStarted, [&](const SessionEvent&) {
+            if (submitted) {
+                return;
+            }
+            submitted = true;
+            lootlocker::core::Send<ProbeDef>(*f.client, ProbeDef::Request(), kUlid,
+                                             [](Result<ProbeDef::Response>) {});
+        });
+
+    // `SetSession` publishes; the handler runs inside the `Update()` below and submits there.
+    Session session;
+    session.session_token = "tok-abc";
+    session.player_ulid   = kUlid;
+    f.client->SetSession(session);
+
+    // **The handler ran and submitted, so the client is busy even though the executor had
+    // nothing to do when `Update()` started.** Without the re-read this is `false`.
+    CHECK(f.client->Update());
+    CHECK(submitted);
+
+    // The submitted request is really queued, not merely counted: the next `Update()` sends it.
+    const std::size_t before = f.SentCount();
+    f.client->Update();
+    CHECK(f.SentCount() == before + 1);
+}
+
 } // namespace
 
 int main()
@@ -643,6 +750,8 @@ int main()
     TestUnauthorizedRefreshFiresSessionRefreshedOnce();
     TestExpiredFiresEvenWhenRecoveryIsOff();
     TestGameScopedRejectionDoesNotFireExpired();
+    TestRejectionWithoutATokenDoesNotFireExpired();
+    TestNoRecoveryHookDeliversTheRejection();
     TestDeliveryIsDeferredToUpdate();
     TestSubscriptionGoingOutOfScopeStopsDelivery();
     TestResetStopsDelivery();
@@ -654,5 +763,6 @@ int main()
     TestStartedAndRefreshedAreDistinct();
     TestHandlerCanUnsubscribeItself();
     TestHandlerCanUnsubscribeAnother();
+    TestHandlerSubmittingDuringDispatchKeepsClientBusy();
     return testing::Report();
 }

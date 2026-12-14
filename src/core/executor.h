@@ -251,6 +251,13 @@ private:
         // delivered on the next `Update()` rather than from inside the callback.
         bool recovery_failed = false;
 
+        // Whether the attempt actually carried `x-session-token` (T11c).
+        //
+        // **`requires_session` describes the endpoint, not the attempt.** A request made
+        // before the player has a session sends no token, so a 401 on it does not mean a
+        // session expired - there was none to expire. The expiry event is gated on this.
+        bool sent_token = false;
+
         // **The rejection that started the recovery, kept verbatim.**
         //
         // Synthesizing a fresh 401 on failure loses the real status (a 403 became a 401), the

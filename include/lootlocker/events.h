@@ -65,6 +65,29 @@ struct SessionEvent : Event {
     std::string player_ulid;
 };
 
+// Marks an event type as one the SDK publishes.
+//
+// **This is what makes `Subscribe<E>(type, ...)` safe without RTTI.** The handler's downcast
+// is only valid if the queue entry really is an `E`, and the queue entry is created by
+// `Publish<E>`. Without this, `Subscribe<OtherEvent>(EventType::SessionStarted, ...)` compiles
+// and then casts a `SessionEvent` to `OtherEvent` - undefined behaviour from a call that
+// looked reasonable.
+//
+// **A new event type must add a specialisation here**, which is the point: the compiler asks
+// the question rather than a comment.
+//
+// The primary template answers `false` rather than being left undefined, so the `static_assert`
+// in `Subscribe` fires with its own message instead of failing to instantiate.
+template <typename E>
+struct EventTypeOf {
+    static constexpr bool kKnown = false;
+};
+
+template <>
+struct EventTypeOf<SessionEvent> {
+    static constexpr bool kKnown = true;
+};
+
 // The event system's shared state. Defined in `src/core/events.cpp`; named here only so
 // `Subscription` can hold a `weak_ptr` to it. Deliberately opaque: the subscription list and
 // the delivery queue are the bus's business, and an adopter that could see them would be
@@ -114,11 +137,26 @@ public:
     // for `type` - `Subscribe<SessionEvent>(EventType::SessionRefreshed, ...)`. It is carried
     // by the template rather than deduced from the handler because a lambda's parameter type
     // is not deducible through a `std::function` conversion.
+    //
+    // **The event type is checked, not just the base class.** `Subscribe<OtherEvent>(
+    // EventType::SessionStarted, ...)` would compile with only a `is_base_of` assert, and
+    // then the SDK's `SessionEvent` would be `static_cast` to `OtherEvent` - undefined
+    // behaviour from a call that looked reasonable. `EventTypeOf<E>` is specialised for every
+    // event type the SDK publishes, so an unknown one is a compile error.
+    //
+    // **The enumerator itself cannot be checked here**, because `type` is a runtime argument
+    // and a `static_assert` on it does not evaluate to a constant. It does not need to be:
+    // `SessionEvent` is the only event type, and it is published under all four session
+    // enumerators, so any `type` an adopter can name is one `SessionEvent` covers.
     template <typename E, typename Handler>
     Subscription Subscribe(EventType type, Handler handler)
     {
         static_assert(std::is_base_of<Event, E>::value,
                       "an event type must derive from lootlocker::Event");
+        static_assert(EventTypeOf<E>::kKnown,
+                      "this event type is not one the SDK publishes - "
+                      "Subscribe<SessionEvent>(EventType::SessionStarted, ...) is the only "
+                      "event type available");
 
         return SubscribeErased(type, [handler](const Event& event) {
             // **A downcast with no RTTI, and it is safe because the queue entry was created
@@ -159,9 +197,18 @@ public:
     // Delivers everything queued. Called by `Client::Update()` after the executor has run, so
     // an event produced by a request is delivered in the same frame as that request's
     // callback (D5).
-    void Dispatch();
+    //
+    // **Not for adopters, so it is private.** Delivery is the client's frame, not the
+    // adopter's: a handler that ran because someone called `Dispatch()` directly would run
+    // outside `Update()`, where the SDK's own ordering guarantees do not hold. `Client` is the
+    // only friend, which is how `core` reaches it - `src/` is not on an adopter's include path
+    // (D18), the same reason `Publish` is public.
 
 private:
+    friend class Client;
+
+    void Dispatch();
+
     Subscription SubscribeErased(EventType type, std::function<void(const Event&)> handler);
     void         PublishErased(std::shared_ptr<const Event> event);
 
