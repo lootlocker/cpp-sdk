@@ -190,7 +190,23 @@ foreach(module IN LISTS LOOTLOCKER_FEATURE_MODULES)
         continue()
     endif()
 
-    add_library(lootlocker_${module} STATIC "src/${module}/${module}.cpp")
+    # **Every `.cpp` in the module's directory**, not one file named after the module. A
+    # module is a namespace, not a file: `auth` holds guest, white label, Steam and
+    # end-session, and each is its own translation unit so two of them can be written in
+    # parallel without touching the same file. Naming a single source would force every new
+    # auth path into one file, which is how `auth.cpp` reached 455 lines.
+    #
+    # `CONFIGURE_DEPENDS` so adding a file re-runs the glob rather than silently producing a
+    # library that is missing it - the failure mode of a plain glob is a link error that
+    # names the caller rather than the missing file.
+    file(GLOB module_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/${module}/*.cpp")
+    if(NOT module_sources)
+        message(FATAL_ERROR
+            "Module '${module}' has no sources in src/${module}/. A declared module must "
+            "compile something, or the module-boundary CI job proves nothing.")
+    endif()
+
+    add_library(lootlocker_${module} STATIC ${module_sources})
     add_library(LootLocker::${module} ALIAS lootlocker_${module})
     target_link_libraries(lootlocker_${module}
         PUBLIC LootLocker::core
