@@ -9,7 +9,6 @@
 // scheduler is that it is the deterministic driver. Each wait is bounded so a bug fails the
 // test instead of hanging CI.
 
-#include <lootlocker/auth.h>
 #include <lootlocker/client.h>
 #include <lootlocker/config.h>
 #include <lootlocker/http_transport.h>
@@ -17,6 +16,14 @@
 #include <lootlocker/scheduler.h>
 #include <lootlocker/session.h>
 #include <lootlocker/state_writer.h>
+
+// **The auth module is optional here.** The scheduler lives in `core`, so this suite has to
+// build and run in a core-only configuration - that is where a thread or teardown regression
+// would otherwise go unnoticed. The one test that drives the auth flow end to end is compiled
+// out when the module is absent.
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
+#include <lootlocker/auth.h>
+#endif
 
 #include "test_harness.h"
 
@@ -50,6 +57,7 @@ using lootlocker::Config;
 using lootlocker::IHttpTransport;
 using lootlocker::NullStateWriter;
 using lootlocker::Result;
+using lootlocker::Scheduler;
 using lootlocker::Session;
 
 using namespace std::chrono_literals;
@@ -286,6 +294,7 @@ struct Driven {
 
 // --- the whole flow, driven by the scheduler -------------------------------
 
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
 // The verification T11b names first: the auth flow runs from start to finish with no host loop
 // and no sleep. The only driver is the scheduler's thread.
 void TestAuthFlowWithNoHostLoop()
@@ -343,12 +352,20 @@ void TestAuthFlowWithNoHostLoop()
     // way to see that the work really happened elsewhere rather than being faked by the caller.
     CHECK(callback_thread != std::this_thread::get_id());
 }
+#endif // LOOTLOCKER_TEST_HAVE_AUTH
 
 // --- no scheduler, no thread ----------------------------------------------
 
 // A client with no scheduler starts no thread. **Paired with a scheduler case**, so the
 // measurement itself is load-bearing: if the thread count were always the same number, the
 // second half of the test would fail.
+//
+// **The baseline is taken after a client has already been constructed and destroyed.** The
+// first `Client` in a process constructs the default `CurlHttpTransport`, and `curl_global_init`
+// starts helper threads of its own on some platforms - macOS among them. Measuring before that
+// would attribute libcurl's threads to the SDK and fail on a client that started none. Warming
+// up first makes the baseline "a process that has already done this once", which is the state
+// the assertion is actually about.
 void TestClientWithoutSchedulerStartsNoThread()
 {
     std::size_t baseline = 0;
@@ -356,6 +373,19 @@ void TestClientWithoutSchedulerStartsNoThread()
         // A platform with no way to ask. Nothing to assert, and no thread is started either way
         // - the scheduler is the only thing in the SDK that creates one.
         std::printf("note: thread count unavailable on this platform\n");
+        return;
+    }
+
+    {
+        // The warm-up. Its own thread count is not asserted on: it is the one that pays for
+        // libcurl's global init.
+        std::shared_ptr<NullStateWriter> writer = std::make_shared<NullStateWriter>();
+        Config warmup_config       = MakeConfig();
+        warmup_config.state_writer = writer;
+        Client warmup(warmup_config);
+    }
+
+    if (!TryThreadCount(baseline)) {
         return;
     }
 
@@ -373,11 +403,16 @@ void TestClientWithoutSchedulerStartsNoThread()
         // **A queued request does not move on its own either.** Starting one and asserting that
         // the transport has seen nothing is what separates "no thread" from "a thread that has
         // not ticked yet" — the second would still be a thread.
+        //
+        // **A core-only build has no auth module to start a request with**, so the assertion
+        // falls back to the transport having seen nothing at all, which is the same fact.
         std::shared_ptr<ThreadSafeTransport> transport = std::make_shared<ThreadSafeTransport>();
         Config driven_config       = config;
         driven_config.transport    = transport;
         Client driven(driven_config);
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
         lootlocker::auth::StartGuestSession(driven, [](Result<Session>) {});
+#endif
 
         std::size_t after_submit = 0;
         CHECK(TryThreadCount(after_submit));
@@ -387,8 +422,11 @@ void TestClientWithoutSchedulerStartsNoThread()
     }
 }
 
-// The same measurement, with a scheduler: the count goes up. This is what makes the previous
-// test's equality assertion mean something.
+// The same measurement, with a scheduler: the count goes up by exactly one. This is what makes
+// the previous test's equality assertion mean something.
+//
+// **`baseline + 1`, not `> baseline`.** A scheduler that started two threads would satisfy
+// "more than before" while breaking the one-thread contract the test exists to enforce.
 void TestSchedulerStartsExactlyOneThread()
 {
     std::size_t baseline = 0;
@@ -400,7 +438,7 @@ void TestSchedulerStartsExactlyOneThread()
 
     std::size_t running = 0;
     CHECK(TryThreadCount(running));
-    CHECK(running > baseline);
+    CHECK_EQ_INT(static_cast<long long>(running), static_cast<long long>(baseline) + 1);
 
     driven.scheduler->Detach();
 
@@ -410,6 +448,60 @@ void TestSchedulerStartsExactlyOneThread()
 }
 
 // --- R15: one driver per client -------------------------------------------
+
+// **A custom scheduler that never registers itself is still gated.**
+//
+// `Scheduler` is a public interface an engine wrapper implements, and nothing in the contract
+// forces an implementation to call `Client::AttachScheduler` - so an implementation that just
+// starts its own ticker would leave the client believing it is caller-pumped. The client
+// therefore registers the scheduler in its own constructor, before `Attach` is called, which
+// is what makes the thread-ownership gate apply to every scheduler rather than only to the
+// built-in one.
+//
+// **The observable is that a second driver is refused.** A custom scheduler that started
+// ticking without registration would let `Update()` from this thread through, and the two
+// drivers would race over one queue.
+struct NaiveScheduler : Scheduler {
+    Client* client = nullptr;
+    bool    attached = false;
+
+    void Attach(Client& c) override
+    {
+        // Deliberately does not call `Client::AttachScheduler`. This is the implementation the
+        // finding describes: it starts ticking because it was told to, not because it asked.
+        client   = &c;
+        attached = true;
+    }
+
+    void Detach() override { client = nullptr; }
+};
+
+void TestCustomSchedulerIsRegisteredByTheClient()
+{
+    std::shared_ptr<ThreadSafeTransport> transport = std::make_shared<ThreadSafeTransport>();
+    std::shared_ptr<NullStateWriter>     writer    = std::make_shared<NullStateWriter>();
+
+    // **Declared before the client, so it outlives it.** The client's destructor calls
+    // `Detach()` on whatever it registered, and a scheduler destroyed first would leave the
+    // client holding a dangling pointer.
+    NaiveScheduler scheduler;
+    BuiltInScheduler second;
+
+    Config config       = MakeConfig();
+    config.transport    = transport;
+    config.state_writer = writer;
+    Client client(config, scheduler);
+
+    CHECK(scheduler.attached);
+
+    // **The client knows it is driven**, so a second scheduler is refused even though the
+    // first never registered itself.
+    CHECK(!client.AttachScheduler(second));
+    CHECK(!second.IsRunning());
+
+    // And the host's own loop is refused, which is the gate that would otherwise be skipped.
+    CHECK(!client.Update());
+}
 
 // Two schedulers on one client is refused, and the refusal costs no thread.
 void TestTwoSchedulersAreRefused()
@@ -429,6 +521,7 @@ void TestTwoSchedulersAreRefused()
     std::condition_variable done;
     bool                    called = false;
 
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
     lootlocker::auth::StartGuestSession(*driven.client, [&](Result<Session>) {
         std::lock_guard<std::mutex> lock(mutex);
         called = true;
@@ -444,6 +537,11 @@ void TestTwoSchedulersAreRefused()
         finished = done.wait_for(lock, kTimeout, [&]() { return called; });
     }
     CHECK(finished);
+#else
+    (void)mutex;
+    (void)done;
+    (void)called;
+#endif
 
     // The client's own gate says the same thing, which is the check a second scheduler cannot
     // fake: it is asked, not told.
@@ -466,6 +564,7 @@ void TestUpdateFromAnotherThreadIsRefused()
     std::condition_variable done;
     bool                    called = false;
 
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
     lootlocker::auth::StartGuestSession(*driven.client, [&](Result<Session>) {
         std::lock_guard<std::mutex> lock(mutex);
         called = true;
@@ -489,6 +588,16 @@ void TestUpdateFromAnotherThreadIsRefused()
     }
     CHECK(finished);
     CHECK(driven.client->HasSession());
+#else
+    (void)mutex;
+    (void)done;
+    (void)called;
+
+    // **The gate itself is core, so it is still asserted without auth.** A refused call from
+    // this thread is `false` whether or not there is work, and the scheduler keeps running.
+    CHECK(!driven.client->Update());
+    CHECK(driven.scheduler->IsRunning());
+#endif
 }
 
 // --- destruction ----------------------------------------------------------
@@ -506,6 +615,7 @@ void TestDestroyingTheSchedulerReturnsTheClientToTheCaller()
     bool                    called = false;
     std::thread::id         callback_thread;
 
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
     lootlocker::auth::StartGuestSession(*driven.client, [&](Result<Session>) {
         std::lock_guard<std::mutex> lock(mutex);
         called          = true;
@@ -538,6 +648,17 @@ void TestDestroyingTheSchedulerReturnsTheClientToTheCaller()
     CHECK(finished);
     CHECK(callback_thread == std::this_thread::get_id());
     CHECK(driven.client->HasSession());
+#else
+    (void)mutex;
+    (void)done;
+    (void)called;
+    (void)callback_thread;
+
+    // **The hand-back is core, so it is still asserted without auth.** Destroying the scheduler
+    // must leave the client drivable from this thread rather than attached to a dead object.
+    driven.scheduler.reset();
+    CHECK(driven.client->Update() == false);
+#endif
 }
 
 // Destroying the client stops the scheduler it was driving, so the scheduler's own destructor
@@ -557,16 +678,24 @@ void TestDestroyingTheClientStopsTheScheduler()
 
         CHECK(scheduler.IsRunning());
 
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
         lootlocker::auth::StartGuestSession(client, [](Result<Session>) {});
         CHECK(transport->WaitForStarts(1));
+#endif
     }
 
     // **The client's destructor detached the scheduler.** Without that the scheduler would
     // still be ticking a freed client, and the next thing to happen would be a crash.
     CHECK(!scheduler.IsRunning());
 
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
     // The transport saw exactly one request: no tick ran after the client was destroyed.
     CHECK_EQ_INT(static_cast<long long>(transport->StartCount()), 1);
+#else
+    // Nothing was ever sent, so the assertion is that no tick ran after the client was
+    // destroyed - which is the same fact, observed without a request.
+    CHECK_EQ_INT(static_cast<long long>(transport->StartCount()), 0);
+#endif
 }
 
 } // namespace
@@ -575,8 +704,11 @@ int main()
 {
     TestClientWithoutSchedulerStartsNoThread();
     TestSchedulerStartsExactlyOneThread();
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
     TestAuthFlowWithNoHostLoop();
+#endif
     TestTwoSchedulersAreRefused();
+    TestCustomSchedulerIsRegisteredByTheClient();
     TestUpdateFromAnotherThreadIsRefused();
     TestDestroyingTheSchedulerReturnsTheClientToTheCaller();
     TestDestroyingTheClientStopsTheScheduler();

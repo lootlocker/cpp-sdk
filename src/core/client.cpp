@@ -327,10 +327,22 @@ Client::Client(const Config& config) : m_impl(new Impl())
 Client::Client(const Config& config, Scheduler& scheduler) : Client(config)
 {
     // Delegating, so the two constructors cannot drift: a client with a scheduler is the same
-    // client, plus a driver. The scheduler decides whether it accepts the post; if it refuses
-    // because something else already drives this client, the client is still usable and is
-    // simply caller-pumped, which is the honest outcome rather than a half-attached one.
-    scheduler.Attach(*this);
+    // client, plus a driver.
+    //
+    // **The client registers the scheduler, not the other way round.** `Attach` is a virtual
+    // an adopter implements, and an implementation that starts its own ticker without calling
+    // `Client::AttachScheduler` would leave `m_impl->scheduler` null - so `Update()` would skip
+    // the thread-ownership gate entirely and a second driver would be accepted. Registration
+    // is therefore part of construction, where the client controls it, and `Attach` is only
+    // told that it may start.
+    //
+    // **A refused registration means no attach at all.** If something else already drives this
+    // client, the scheduler is not told to start: a scheduler that started anyway would be the
+    // second driver R15 exists to prevent. The client stays caller-pumped, which is the honest
+    // outcome rather than a half-attached one.
+    if (AttachScheduler(scheduler)) {
+        scheduler.Attach(*this);
+    }
 }
 
 Client::~Client()
@@ -342,13 +354,15 @@ Client::~Client()
     // tick finishes. Destroying the executor first would leave the tick reading freed memory,
     // which is the failure a scheduler makes far more likely than a host loop ever did.
     //
-    // Read under the lock and cleared, so a `Detach` running on the scheduler's own thread (an
-    // adopter destroying the scheduler while a tick runs) does not double-detach.
+    // **The pointer stays installed until `Detach` has joined.** Clearing it first would open a
+    // window in which another thread calls `Update()`, skips the affinity gate because
+    // `m_impl->scheduler` is null, and enters the single-threaded executor while the tick
+    // thread is still in flight. `Detach` releases it through `DetachScheduler`, which is the
+    // one place that clears it.
     Scheduler* scheduler = nullptr;
     {
         std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
         scheduler = m_impl->scheduler;
-        m_impl->scheduler = nullptr;
     }
     if (scheduler != nullptr) {
         scheduler->Detach();

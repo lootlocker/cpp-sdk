@@ -79,9 +79,12 @@ void BuiltInScheduler::Attach(Client& client)
         return;
     }
 
-    // **The client decides, and it decides before any thread exists.** Asking first is what
-    // makes "a refused scheduler starts no thread" true rather than approximately true: a
-    // thread started and then abandoned would already have ticked.
+    // **The client decides, and it decides before any thread exists.** The constructor has
+    // already registered this scheduler, so this call is a no-op for the accepted one - but it
+    // is what refuses a scheduler attached outside the constructor, which is the other way to
+    // become a second driver. Asking first is also what makes "a refused scheduler starts no
+    // thread" true rather than approximately true: a thread started and then abandoned would
+    // already have ticked.
     if (!client.AttachScheduler(*this)) {
         return;
     }

@@ -38,15 +38,16 @@ class Scheduler {
 public:
     virtual ~Scheduler() = default;
 
-    // Called by the client once, at construction. The scheduler must call `client.Update()`
-    // from whatever thread it owns.
+    // Called by the client once, at construction, **after** the client has registered this
+    // scheduler. The scheduler must call `client.Update()` from whatever thread it owns.
     //
     // **Called from the constructing thread**, so an implementation that starts a thread here
     // must not assume the client is already being ticked when this returns.
     //
     // **The client decides whether it accepts a driver**, not the scheduler: only the client
-    // knows whether something else already ticks it. An implementation that wants to know
-    // asks `Client::AttachScheduler` itself, which is what `BuiltInScheduler` does.
+    // knows whether something else already ticks it. Registration is part of construction, so
+    // an implementation does not have to ask - but one that starts a ticker without being
+    // attached is still gated by `Client::Update()`'s thread check.
     virtual void Attach(Client& client) = 0;
 
     // Called by the client once, at destruction, and by the scheduler's own destructor.
@@ -85,6 +86,9 @@ public:
     // Starts the thread. **Refused when the client is already driven**, in which case no
     // thread is started and `IsRunning()` stays false - the client decides, because only the
     // client knows whether something else already ticks it (R15).
+    //
+    // The constructor registers the scheduler before calling this, so the check is a no-op for
+    // the accepted one; it is what refuses a scheduler attached outside the constructor.
     //
     // Idempotent: attaching an already-running scheduler to the same client does nothing.
     void Attach(Client& client) override;
