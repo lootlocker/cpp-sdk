@@ -427,6 +427,13 @@ void TestClientWithoutSchedulerStartsNoThread()
 //
 // **`baseline + 1`, not `> baseline`.** A scheduler that started two threads would satisfy
 // "more than before" while breaking the one-thread contract the test exists to enforce.
+//
+// **The stopped count is polled to a bound, not read once.** `Detach()` joins the thread, so
+// the thread is gone by the time it returns - but the *process's* thread list is not
+// necessarily updated in the same instant. macOS's `task_threads` in particular can still
+// report a joined thread for a moment, which made a single read flaky there. Polling keeps the
+// assertion exact (the count must come back to the baseline) without asserting on how quickly
+// the kernel reaps the entry.
 void TestSchedulerStartsExactlyOneThread()
 {
     std::size_t baseline = 0;
@@ -443,7 +450,14 @@ void TestSchedulerStartsExactlyOneThread()
     driven.scheduler->Detach();
 
     std::size_t stopped = 0;
-    CHECK(TryThreadCount(stopped));
+    const auto  deadline = std::chrono::steady_clock::now() + kTimeout;
+    for (;;) {
+        CHECK(TryThreadCount(stopped));
+        if (stopped == baseline || std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
     CHECK_EQ_INT(static_cast<long long>(stopped), static_cast<long long>(baseline));
 }
 
