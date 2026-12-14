@@ -162,6 +162,19 @@ target_link_libraries(test_definition PRIVATE LootLocker::core lootlocker_compil
 target_include_directories(test_definition PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME definition COMMAND test_definition)
 
+# Malformed-response handling (T9b, D23). `src/core` is on the include path because the
+# definition layer and `Send<Definition>()` are internal (D18).
+#
+# Links `core` only, deliberately: the failure shapes are the generic layer's, and a test
+# that needed a module could not run under `-DLOOTLOCKER_MODULE_ONLY=core`.
+add_executable(test_malformed test_malformed.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_malformed ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
+target_link_libraries(test_malformed PRIVATE LootLocker::core lootlocker_compile_options)
+target_include_directories(test_malformed PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+add_test(NAME malformed COMMAND test_malformed)
+
 # The StateWriter seam (T12a). Public surface, so no `src/` include path is needed - except
 # for the store-follows-the-writer test, which reaches the store because that is what actually
 # persists a session.
