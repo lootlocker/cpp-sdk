@@ -1,2 +1,0 @@
-s:lootlocker_player_01ARZ3NDEKTSV4RRFFQ69G5FAV={"guest_identifier":"","last_active_at":0,"player_ulid":"01ARZ3NDEKTSV4RRFFQ69G5FAV","session":{"check_grant_notifications":false,"player_created_at":0,"player_id":0,"player_identifier":"","player_name":"","player_ulid":"01ARZ3NDEKTSV4RRFFQ69G5FAV","public_uid":"","refresh_token":"","seen_before":false,"session_token":"tok-abc"},"version":1,"white_label_email":"","white_label_token":""}
-s:lootlocker_players={"active":"01ARZ3NDEKTSV4RRFFQ69G5FAV","players":["01ARZ3NDEKTSV4RRFFQ69G5FAV"],"version":1}
