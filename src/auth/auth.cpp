@@ -272,7 +272,7 @@ namespace auth {
 
 namespace {
 
-// Installs the recovery hook on the client, once.
+// Installs the recovery hook on the client.
 //
 // **Two strategies, chosen by what the player has** (T18). A player with a refresh token
 // refreshes. A player without one re-runs the original auth call using the persisted
@@ -280,15 +280,25 @@ namespace {
 // both return a plain `PostSessionResponse` with no refresh token. That works because guest
 // continuity already depends on the identifier surviving a restart.
 //
-// **Installed from `Client::RestoreSession` as well as from a session start.** A restored
-// session is the common case after a restart: the game calls `RestoreSession()` and then makes
-// a player-scoped request, never starting a fresh guest session. Installing only on a session
-// start left that path with no hook, so the first 401 was delivered instead of recovered -
-// which is exactly the case the feature exists for.
+// **Installed from every auth entry point**, so a game that authenticates needs nothing. A
+// game that only restores calls `EnableSessionRecovery` once at startup, because `core` cannot
+// reach `auth` to install it (D17) and a new process starts with no hook.
+//
+// **The hook is per player, not per client.** It is consulted with the ULID of the player whose
+// request was rejected, and it answers "can *this* player recover" - so a client holding a
+// guest and a platform-authenticated player recovers the guest and leaves the other alone. A
+// client-wide "recovery is on" flag could not express that, and would either recover a player
+// it cannot or refuse one it could.
 void InstallSessionRecovery(Client& ll)
 {
     ll.SetSessionRecoveryHook(
         [&ll](const std::string& player_ulid, std::function<void(bool)> on_done) -> bool {
+            // **The adopter's permission, checked first.** A game that turned recovery off
+            // gets the 401 delivered, which is what it asked for.
+            if (!ll.GetConfig().recover_rejected_sessions) {
+                return false;
+            }
+
             const Optional<Session> cached = ll.GetCachedSession(player_ulid);
 
             // **A refresh token is the cheap path**, and the only one that does not re-run an
@@ -309,6 +319,11 @@ void InstallSessionRecovery(Client& ll)
             // **The identifier is passed explicitly**, not left to the staging slot: the slot
             // is consumed on use, and a recovery that relied on it would work once and then
             // silently create a new account on the second attempt.
+            //
+            // **No identifier means this player cannot recover**, which is the per-player
+            // capability check: a platform-authenticated player has no guest identifier, so
+            // it is not recovered even with `recover_rejected_sessions` true. That is the
+            // honest answer rather than a failed attempt.
             const Optional<std::string> identifier = ll.GetGuestIdentifier(player_ulid);
             if (!identifier.has_value() || identifier->empty()) {
                 return false;
