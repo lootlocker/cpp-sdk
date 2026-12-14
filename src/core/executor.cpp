@@ -357,7 +357,10 @@ void Executor::FinishOrRetry(RequestId id, Completion completion, std::int64_t n
         //
         // Published before the recovery attempt, so a handler sees "expired" before
         // "refreshed" - which is the order the two happened in.
-        if (m_on_session_expired) {
+        // **`sent_token`, not `requires_session`** (T11c). The latter describes the endpoint;
+        // a request made before the player has a session sends no token, and a 401 on it does
+        // not mean a session expired - there was none to expire.
+        if (m_on_session_expired && entry.sent_token) {
             m_on_session_expired(entry.request.player_ulid);
         }
 
@@ -377,8 +380,14 @@ void Executor::FinishOrRetry(RequestId id, Completion completion, std::int64_t n
         // without a round trip may call back immediately; one that has to authenticate calls
         // back from a later `Update()`. Both are handled by looking the entry up again rather
         // than holding a reference, because it may have been erased by a cancellation.
-        const bool started = m_on_session_rejected(
-            player_ulid, [this, id_for_callback](bool recovered) {
+        //
+        // **An empty hook means "no recovery is possible"**, not "call it anyway". A client
+        // that never linked the auth module has no hook, and calling through an empty
+        // `std::function` terminates - so the rejection is delivered instead, which is the
+        // honest answer for a client that cannot recover.
+        const bool started =
+            m_on_session_rejected &&
+            m_on_session_rejected(player_ulid, [this, id_for_callback](bool recovered) {
                 const auto held = m_entries.find(id_for_callback);
                 if (held == m_entries.end()) {
                     return;
@@ -655,6 +664,11 @@ bool Executor::Update()
                 const std::string token = m_session_token(entry.request.player_ulid);
                 if (!token.empty()) {
                     request.headers.Set("x-session-token", token);
+                    // **Recorded, because `requires_session` describes the endpoint, not the
+                    // attempt** (T11c). A request made before the player has a session sends
+                    // no token, and a 401 on it does not mean a session expired - there was
+                    // none to expire. The expiry event is gated on this.
+                    entry.sent_token = true;
                 }
             }
 

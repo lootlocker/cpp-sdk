@@ -308,9 +308,17 @@ bool Client::Update()
     // reason.
     m_impl->events.Dispatch();
 
-    // `Dispatch()` cannot make the client busy: it delivers what is already queued and
-    // publishes nothing itself. So the executor's answer is the answer.
-    return busy;
+    // **`Dispatch()` can make the client busy, so the answer is re-read rather than assumed.**
+    // A handler is free to submit a request - that is the ordinary way to react to
+    // `SessionExpired` - and the executor's answer was taken before the handler ran. Returning
+    // the stale `false` would tell a game that drives `Update()` in a loop that there is
+    // nothing left to do, and the request the handler just submitted would sit queued until
+    // something else happened to call `Update()` again.
+    //
+    // **`QueuedCount()`, not a second `Update()`.** A second `Update()` would tick the
+    // transport and the rate limiter twice in one frame, which is a real behaviour change for
+    // a question that only needs the queue's length.
+    return busy || m_impl->executor->QueuedCount() > 0;
 }
 
 EventSystem& Client::Events()
