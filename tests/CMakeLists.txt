@@ -214,6 +214,20 @@ if(TARGET LootLocker::auth)
     add_test(NAME session_recovery COMMAND test_session_recovery)
 endif()
 
+# Broadcasts (T17). Links the broadcasts module, so it exercises the real module target -
+# including the facade, which is the part of this task that was previously a link error.
+#
+# Gated on the module being declared, for the same reason the auth tests are: with
+# -DLOOTLOCKER_MODULE_ONLY=core there is no LootLocker::broadcasts to link, and an
+# unconditional link makes `cmake` fail at configure time with a target-not-found error.
+# Module-only configurations must still configure cleanly, because that is how the
+# module-boundary CI proves isolation.
+if(TARGET LootLocker::broadcasts)
+    add_executable(test_broadcasts test_broadcasts.cpp)
+    target_link_libraries(test_broadcasts PRIVATE LootLocker::broadcasts lootlocker_compile_options)
+    add_test(NAME broadcasts COMMAND test_broadcasts)
+endif()
+
 # The end-to-end transport test (T11, owner 2026-11-13): a real round trip through the real
 # curl transport against a loopback server, plus the proof that `Config::transport` is
 # actually consulted.

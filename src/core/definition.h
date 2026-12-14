@@ -54,10 +54,22 @@ struct RawResponse {
 template <typename Def, typename = void>
 struct HasNormalizeResponse : std::false_type {};
 
+// **The `, void()` is load-bearing, not decoration.** The usual detection idiom relies on
+// `decltype(expr)` being `void` so the partial specialisation matches the primary's default
+// second argument. Here `expr` is a cast to a function-pointer type, so `decltype(expr)` is
+// that pointer type - which never matches `void`, and the specialisation is silently never
+// selected. The trait then reports `false` for every definition, `Normalize` compiles to a
+// no-op, and a definition's `NormalizeResponse` is dead code with no diagnostic anywhere.
+//
+// That is exactly what happened: this trait was written with the cast alone, and it went
+// unnoticed until T17 added the first definition that actually has a `NormalizeResponse`.
+// The comma operator discards the cast's type and yields `void`, which is what the idiom
+// needs. `HasToJson` below already had the right shape.
 template <typename Def>
 struct HasNormalizeResponse<
     Def, decltype(static_cast<void (*)(typename Def::Response&, const RawResponse&)>(
-             &Def::NormalizeResponse))> : std::true_type {};
+                      &Def::NormalizeResponse),
+                  void())> : std::true_type {};
 
 // Calls `NormalizeResponse` when the definition has one, and does nothing when it does not.
 template <typename Def>

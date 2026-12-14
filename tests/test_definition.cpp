@@ -396,6 +396,37 @@ void TestNormalizeIsOptional()
     CHECK(!lootlocker::core::HasNormalizeResponse<ListBroadcastsDef>::value);
 }
 
+// **The other half of the trait, and the half that was silently broken.** A definition that
+// *does* declare `NormalizeResponse` must be detected, or the hook is dead code with no
+// diagnostic anywhere - which is what happened: the detection idiom was missing its `void()`
+// and reported `false` for every definition, so no `NormalizeResponse` ever ran.
+//
+// Asserted on the trait rather than only through a definition's behaviour, because a
+// definition whose normalisation happens to be a no-op would pass a behavioural test while
+// the trait stayed broken.
+struct NormalizingDef {
+    static constexpr const char* kMethod = "GET";
+    static constexpr const char* kPath   = "/game/normalizing";
+
+    struct Request {};
+    struct Response {
+        bool normalized = false;
+    };
+
+    static void ConstructQueryParameters(const Request&, lootlocker::core::QueryParameters&) {}
+    static void ConstructHeaders(const Request&, lootlocker::HeaderMap&) {}
+
+    static void NormalizeResponse(Response& r, const lootlocker::core::RawResponse&)
+    {
+        r.normalized = true;
+    }
+};
+
+void TestNormalizeIsDetected()
+{
+    CHECK(lootlocker::core::HasNormalizeResponse<NormalizingDef>::value);
+}
+
 // --- query parameters ------------------------------------------------------
 
 void TestQueryParameterEncoding()
@@ -863,6 +894,7 @@ int main()
     TestWrongShapeIsAnError();
     TestHttpFailure();
     TestNormalizeIsOptional();
+    TestNormalizeIsDetected();
     TestQueryParameterEncoding();
     TestQueryParameterEmpty();
     TestQueryParameterDoubleFormatting();
