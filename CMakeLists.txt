@@ -167,6 +167,56 @@ if(LOOTLOCKER_WITH_CURL AND CURL_FOUND)
     target_compile_definitions(lootlocker_core PUBLIC LOOTLOCKER_HAVE_CURL)
 endif()
 
+# Copy curl's runtime DLL next to the library.
+#
+# **Without this, every test binary fails to start on Windows** with `STATUS_DLL_NOT_FOUND`
+# (0xc0000135) - a modal "libcurl-x64.dll was not found" dialog per test, which is what a
+# developer sees instead of a test result. It is not a build error, so nothing in the build
+# output points at it.
+#
+# **This used to be a manual copy**, done once in one build directory and never repeated. That
+# works until someone configures a second directory - a new worktree, a second configuration,
+# a fresh clone - and then every test in it fails for a reason that has nothing to do with the
+# code. Automating it is the only way it stays true.
+#
+# **Detected by looking for the DLL, not by asking CMake what kind of library it is.**
+# `FindCURL` builds `CURL::libcurl` from a bare path, so its `TYPE` is `UNKNOWN_LIBRARY` and
+# cannot distinguish a shared import library from a static one. The DLL sitting beside the
+# import library is the reliable signal, and it is also exactly the file that has to be copied.
+#
+# `tests/CMakeLists.txt` does the same for the test directory, because a test executable lives
+# there and Windows resolves a DLL from the executable's own directory first.
+if(LOOTLOCKER_WITH_CURL AND CURL_FOUND AND WIN32)
+    get_target_property(curl_imported_location CURL::libcurl IMPORTED_IMPLIB)
+    if(NOT curl_imported_location)
+        get_target_property(curl_imported_location CURL::libcurl IMPORTED_LOCATION)
+    endif()
+    if(NOT curl_imported_location)
+        set(curl_imported_location "${CURL_LIBRARY}")
+    endif()
+
+    if(curl_imported_location)
+        get_filename_component(curl_lib_dir "${curl_imported_location}" DIRECTORY)
+        file(GLOB curl_runtime_dlls "${curl_lib_dir}/libcurl*.dll")
+
+        if(curl_runtime_dlls)
+            foreach(dll IN LISTS curl_runtime_dlls)
+                get_filename_component(dll_name "${dll}" NAME)
+                add_custom_command(TARGET lootlocker_core POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${dll}" "$<TARGET_FILE_DIR:lootlocker_core>"
+                    COMMENT "Copying ${dll_name} next to the library"
+                    VERBATIM)
+            endforeach()
+        else()
+            message(STATUS
+                "No libcurl*.dll beside ${curl_lib_dir}: assuming a static curl, so there is "
+                "no runtime DLL to copy. If curl is actually shared, test executables will "
+                "fail to start on Windows with STATUS_DLL_NOT_FOUND.")
+        endif()
+    endif()
+endif()
+
 add_library(LootLocker::core ALIAS lootlocker_core)
 
 target_include_directories(lootlocker_core
