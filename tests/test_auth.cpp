@@ -491,7 +491,17 @@ void TestWrongTypeMessage()
 // `Config` holds a `weak_ptr`, so a temporary expires before the client is constructed and
 // the SDK silently falls back to the default file - which would make this test pass for the
 // wrong reason.
-void TestGuestIdentifierIsReusedAcrossRestarts()
+// **A fresh guest start is a fresh account** (T9h).
+//
+// The staging slot used to be read back on the next start, so a restart reused the previous
+// identifier. That made the slot do two jobs - crash recovery and "reuse on next start" - and
+// the second one is unsafe: under two overlapping starts the slot still holds the first
+// call's value when the second resolves, so both send the same identifier and the second
+// player is created as the first.
+//
+// A game that wants to continue as a known player restores it and passes the identifier
+// explicitly, which is what `Player`-based recovery does.
+void TestFreshGuestStartIsAFreshAccount()
 {
     TempFile file("reuse");
 
@@ -531,8 +541,89 @@ void TestGuestIdentifierIsReusedAcrossRestarts()
         const IHttpTransport::Request* sent = f.Sent();
         CHECK(sent != nullptr);
         if (sent != nullptr) {
-            CHECK_EQ(FieldFromBody(sent->body, "player_identifier"), first_identifier);
+            CHECK(FieldFromBody(sent->body, "player_identifier") != first_identifier);
         }
+    }
+}
+
+// **Two overlapping guest starts each keep their own identifier** (T9h).
+//
+// The bug this covers: the identifier used to be staged under one client-wide key and
+// consumed by `SetSession` from whatever was there when a response arrived. With two starts
+// in flight, the first response consumed the *second* call's identifier, and the second
+// response found nothing - so one player was recorded under the other's identifier, and the
+// next launch re-authenticated as the wrong account.
+//
+// The fix carries the identifier on the request and passes it to `SetSession`, so the
+// response is joined to the identifier that was actually sent.
+//
+// **The responses are completed out of order on purpose.** Completing them in order would
+// pass even with the shared slot, because the slot would happen to hold the right value.
+void TestOverlappingGuestStartsKeepTheirOwnIdentifiers()
+{
+    TempFile file("overlap");
+
+    std::shared_ptr<lootlocker::FileStateWriter> writer =
+        std::make_shared<lootlocker::FileStateWriter>(file.path);
+
+    Config config = MakeConfig();
+    config.state_writer = writer;
+
+    Fixture f(config);
+
+    // Two starts, both in flight before either response arrives.
+    lootlocker::auth::StartGuestSession(*f.client, [](Result<Session>) {});
+    f.client->Update();
+    lootlocker::auth::StartGuestSession(*f.client, [](Result<Session>) {});
+    f.client->Update();
+
+    const std::deque<IHttpTransport::TransferId>& order = f.transport->Order();
+    CHECK_EQ_INT(static_cast<long long>(order.size()), 2);
+    if (order.size() != 2) {
+        return;
+    }
+
+    const std::string first_identifier =
+        FieldFromBody(f.transport->FindRequest(order[0])->body, "player_identifier");
+    const std::string second_identifier =
+        FieldFromBody(f.transport->FindRequest(order[1])->body, "player_identifier");
+
+    CHECK(!first_identifier.empty());
+    CHECK(!second_identifier.empty());
+    CHECK(first_identifier != second_identifier);
+
+    // **The second response arrives first.** With a shared slot this is where the crossing
+    // happens: the slot holds the second identifier, and the first response would consume it.
+    f.transport->Complete(order[1], 200, kSessionBody);
+    f.client->Update();
+
+    // The second player is recorded under the identifier it actually sent.
+    CHECK(f.client->GetGuestIdentifier("01ARZ3NDEKTSV4RRFFQ69G5FAV").has_value());
+    if (f.client->GetGuestIdentifier("01ARZ3NDEKTSV4RRFFQ69G5FAV").has_value()) {
+        CHECK_EQ(*f.client->GetGuestIdentifier("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+                 second_identifier);
+    }
+
+    // Now the first response, for a different player.
+    const char* kSecondPlayerBody = R"({
+        "session_token": "tok-def",
+        "player_identifier": "pid-2",
+        "player_ulid": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "public_uid": "EFGH5678",
+        "player_name": "Second",
+        "player_id": 9007199254740994,
+        "player_created_at": "2026-01-01T00:00:00Z",
+        "seen_before": false,
+        "check_grant_notifications": false
+    })";
+    f.transport->Complete(order[0], 200, kSecondPlayerBody);
+    f.client->Update();
+
+    // **The first player keeps the identifier it sent**, not the second one's.
+    CHECK(f.client->GetGuestIdentifier("01ARZ3NDEKTSV4RRFFQ69G5FAW").has_value());
+    if (f.client->GetGuestIdentifier("01ARZ3NDEKTSV4RRFFQ69G5FAW").has_value()) {
+        CHECK_EQ(*f.client->GetGuestIdentifier("01ARZ3NDEKTSV4RRFFQ69G5FAW"),
+                 first_identifier);
     }
 }
 
@@ -618,7 +709,13 @@ void TestExplicitIdentifierWinsAndPersists()
         }
     }
 
-    // A second launch, with no explicit identifier: the persisted one is used.
+    // A second launch, with no explicit identifier: **a fresh account**, not the first one.
+    //
+    // This is the contract T9h settled. The staging slot is crash recovery, not a "reuse on
+    // next start" mechanism - reading it back made two overlapping starts send the same
+    // identifier, so the second player was created as the first. A game that wants to
+    // continue as a known player restores it and passes the identifier explicitly, which is
+    // what `Player`-based recovery does.
     std::shared_ptr<lootlocker::FileStateWriter> reopened =
         std::make_shared<lootlocker::FileStateWriter>(file.path);
 
@@ -632,7 +729,7 @@ void TestExplicitIdentifierWinsAndPersists()
     const IHttpTransport::Request* sent = f.Sent();
     CHECK(sent != nullptr);
     if (sent != nullptr) {
-        CHECK_EQ(FieldFromBody(sent->body, "player_identifier"), "chosen-by-the-game");
+        CHECK(FieldFromBody(sent->body, "player_identifier") != "chosen-by-the-game");
     }
 }
 
@@ -812,7 +909,8 @@ int main()
     TestWrongTypeMessage();
     TestSystemTimezoneIsNotSentAutomatically();
     TestInjectedProviderIsUsedWhenAsked();
-    TestGuestIdentifierIsReusedAcrossRestarts();
+    TestFreshGuestStartIsAFreshAccount();
+    TestOverlappingGuestStartsKeepTheirOwnIdentifiers();
     TestStagingIdentifierIsConsumed();
     TestExplicitIdentifierWinsAndPersists();
     TestNullWriterGeneratesNewIdentifierEachTime();

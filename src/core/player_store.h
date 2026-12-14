@@ -40,16 +40,17 @@ extern const char* const kKeyPrefix;
 
 // The key holding the guest identifier to send on the *next* guest authentication.
 //
-// **A staging slot, consumed on use, not a per-player key.** The identifier is chosen before
-// the request is sent, and the player's ULID is not known until the response arrives - so
-// there is no record to key it by yet. It is written here before the request, because a crash
-// between sending and receiving would otherwise lose the identifier and orphan the account the
-// server just created.
+// **A staging slot for crash recovery, not the source of truth for a session's identity.**
+// The identifier is chosen before the request is sent, and the player's ULID is not known
+// until the response arrives - so there is no record to key it by yet. It is written here
+// before the request, because a crash between sending and receiving would otherwise lose the
+// identifier and orphan the account the server just created.
 //
-// When the session arrives, `Client::SetSession` copies it into the player's record and
-// **clears this key**. The next guest start then finds nothing staged and generates a fresh
-// one, which is what makes multiple local guests work: one flat key cannot represent two, and
-// the second start would otherwise overwrite the first and orphan that player's account.
+// **It is not how a session learns its identifier** (T9h). The auth path carries the
+// identifier on the request and passes it to `Client::SetSession`, so two overlapping guest
+// starts cannot cross theirs. This slot is only the crash-recovery copy, and it is cleared
+// once a session has succeeded - but only if it still holds that session's identifier, since
+// a later start may have overwritten it.
 //
 // **The value already carries the prefix**, so every caller - auth, the client and the store -
 // gets the same key without having to remember to apply it.

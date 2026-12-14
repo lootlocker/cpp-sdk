@@ -64,15 +64,21 @@ std::string GenerateGuestIdentifier()
     return std::string(buffer);
 }
 
-// The identifier to send: the caller's, else the persisted one, else a new one.
+// The identifier to send: the caller's, else a new one.
 //
-// **Whatever is chosen is persisted, including the caller's.** A game that supplies an
-// identifier on the first launch and then relies on the SDK's persisted value would
-// otherwise get a different account on the next launch - which is the failure this whole
-// mechanism exists to prevent.
+// **The staging slot is not consulted here** (T9h). It exists for crash recovery - a value
+// written before the request so a crash between sending and receiving does not orphan the
+// account the server just created - and reading it back here made it do a second job it
+// cannot do safely: "reuse the identifier on the next start". Under two overlapping starts
+// the slot still holds the first call's value when the second resolves, so both would send
+// the same identifier and the second player would be created as the first.
 //
-// The value is written *before* the request is sent. A crash between sending and receiving
-// would otherwise lose the identifier and orphan the account the server just created.
+// **Reuse across restarts comes from the player's record, not from this slot.** A game that
+// wants to continue as a known player restores it and passes `guest_identifier` explicitly,
+// which is what `Player`-based recovery already does. A fresh guest start is a fresh account,
+// which is the correct reading of "start a guest session".
+//
+// **Whatever is chosen is persisted before the request is sent**, so a crash does not lose it.
 std::string ResolveGuestIdentifier(Client& ll, const GuestSessionInputs& inputs)
 {
     std::shared_ptr<IStateWriter> writer = ll.GetStateWriter().lock();
@@ -84,13 +90,6 @@ std::string ResolveGuestIdentifier(Client& ll, const GuestSessionInputs& inputs)
         return *inputs.guest_identifier;
     }
 
-    if (writer) {
-        std::string persisted;
-        if (writer->GetString(kGuestIdentifierKey, persisted) && !persisted.empty()) {
-            return persisted;
-        }
-    }
-
     const std::string generated = GenerateGuestIdentifier();
     if (writer) {
         writer->SetString(kGuestIdentifierKey, generated);
@@ -98,6 +97,30 @@ std::string ResolveGuestIdentifier(Client& ll, const GuestSessionInputs& inputs)
     return generated;
 }
 
+
+// Clears the staging key, but only if it still holds `identifier`.
+//
+// **The staging key survives a crash between sending and receiving**, which is why it is
+// written before the request rather than after the response. Once a session has succeeded the
+// identifier lives in the player's record, so the slot is cleared - otherwise the next guest
+// start would read it and silently log back in as the same player, and two local guests could
+// never coexist.
+//
+// **Only if it still holds ours** (T9h). A second guest start may have overwritten the slot
+// while this request was in flight; erasing unconditionally would destroy *its* crash
+// recovery, and the identifier it needs is not ours to discard.
+void ConsumeStagedIdentifier(Client& ll, const std::string& identifier)
+{
+    std::shared_ptr<IStateWriter> writer = ll.GetStateWriter().lock();
+    if (!writer) {
+        return;
+    }
+
+    std::string staged;
+    if (writer->GetString(kGuestIdentifierKey, staged) && staged == identifier) {
+        writer->Erase(kGuestIdentifierKey);
+    }
+}
 
 } // namespace
 
@@ -192,12 +215,21 @@ RequestId StartGuestSession(Client& ll, const GuestSessionInputs& inputs,
         request.has_optionals = false;
     }
 
-    return core::Send<core::GuestSessionDef>(        ll, request, [&ll, on_done](Result<Session> result) {
+    return core::Send<core::GuestSessionDef>(
+        ll, request,
+        [&ll, identifier = request.player_identifier, on_done](Result<Session> result) {
             if (result.Ok()) {
-                // Stored on the client so subsequent requests carry `x-session-token` and
-                // `GetSession()` returns it. Done here rather than by the caller, because a
-                // caller that forgot would get a 401 on the next call with no clue why.
-                ll.SetSession(result.Value());
+                // **The identifier this session belongs to is the one that was sent**, not
+                // whatever a shared slot happens to hold when the response arrives (T9h).
+                // Two overlapping guest starts each carry their own, so neither can consume
+                // the other's.
+                ll.SetSession(result.Value(), identifier);
+
+                // **The staging slot is cleared only if it still holds this identifier.** A
+                // second guest start may have overwritten it while this request was in
+                // flight, and erasing unconditionally would destroy that call's crash
+                // recovery.
+                ConsumeStagedIdentifier(ll, identifier);
             }
             on_done(std::move(result));
         });
