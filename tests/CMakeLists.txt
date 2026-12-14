@@ -3,6 +3,7 @@
 #
 # One executable per area, so a failure names the area and the suites stay independent.
 
+
 add_executable(test_version test_version.cpp)
 target_link_libraries(test_version PRIVATE LootLocker::core lootlocker_compile_options)
 # The expected version comes from CMake, not from the generated header, so a stale header
@@ -12,6 +13,40 @@ target_compile_definitions(test_version PRIVATE
     LOOTLOCKER_EXPECTED_MINOR=${PROJECT_VERSION_MINOR}
     LOOTLOCKER_EXPECTED_PATCH=${PROJECT_VERSION_PATCH})
 add_test(NAME version COMMAND test_version)
+
+# **The curl runtime DLL has to sit beside the test executables, not just the library.**
+#
+# Windows resolves a DLL from the executable's own directory first, and a test binary lives in
+# `tests/` - so the copy in the build root is not enough. Without this every test fails to
+# start with `STATUS_DLL_NOT_FOUND` (0xc0000135), which surfaces as a modal "libcurl-x64.dll
+# was not found" dialog per test rather than as a test failure.
+#
+# Attached to `test_version` because it is the first target declared, and a POST_BUILD hook
+# runs once per build of that target - which is enough to keep the directory populated. The
+# library's own hook handles the build root.
+if(LOOTLOCKER_WITH_CURL AND CURL_FOUND AND WIN32)
+    get_target_property(curl_imported_location CURL::libcurl IMPORTED_IMPLIB)
+    if(NOT curl_imported_location)
+        get_target_property(curl_imported_location CURL::libcurl IMPORTED_LOCATION)
+    endif()
+    if(NOT curl_imported_location)
+        set(curl_imported_location "${CURL_LIBRARY}")
+    endif()
+
+    if(curl_imported_location)
+        get_filename_component(curl_lib_dir "${curl_imported_location}" DIRECTORY)
+        file(GLOB curl_runtime_dlls "${curl_lib_dir}/libcurl*.dll")
+
+        foreach(dll IN LISTS curl_runtime_dlls)
+            get_filename_component(dll_name "${dll}" NAME)
+            add_custom_command(TARGET test_version POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${dll}" "${CMAKE_CURRENT_BINARY_DIR}"
+                COMMENT "Copying ${dll_name} next to the test executables"
+                VERBATIM)
+        endforeach()
+    endif()
+endif()
 
 add_executable(test_result test_result.cpp)
 target_link_libraries(test_result PRIVATE LootLocker::core lootlocker_compile_options)
