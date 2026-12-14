@@ -295,6 +295,56 @@ void TestSignUpRequestShape()
     CHECK(sent->body.find("player@example.com") != std::string::npos);
 }
 
+// **An empty 200 is a malformed response, not a successful sign-up.** `Send` used to treat
+// any empty body as success, so an empty 200 reached `NormalizeResponse` as
+// `already_exists == false` and was reported as a sign-up that happened. Only a 204 is the
+// documented empty success.
+void TestEmptyTwoHundredIsMalformed()
+{
+    Fixture f(MakeConfig());
+
+    bool called = false;
+    bool ok     = true;
+    lootlocker::auth::SignUpWhiteLabel(*f.client, MakeCredentials(),
+                                       [&](Result<WhiteLabelSession> r) {
+                                           called = true;
+                                           ok     = r.Ok();
+                                       });
+    f.client->Update();
+
+    f.Complete(0, 200, "");
+    f.client->Update();
+
+    CHECK(called);
+    CHECK(!ok);
+}
+// **A 204 means "that email is already registered", and is delivered as a failure.** The
+// backend answers 204 rather than an error, so without this the caller would be told the
+// account was created when it was not - and the next login would be the first time they
+// learned otherwise.
+void TestNoContentMeansAlreadyRegistered()
+{
+    Fixture f(MakeConfig());
+
+    bool called = false;
+    bool ok     = true;
+    std::string message;
+    lootlocker::auth::SignUpWhiteLabel(*f.client, MakeCredentials(),
+                                       [&](Result<WhiteLabelSession> r) {
+                                           called  = true;
+                                           ok      = r.Ok();
+                                           message = r.Error().message;
+                                       });
+    f.client->Update();
+
+    f.Complete(0, 204, "");
+    f.client->Update();
+
+    CHECK(called);
+    CHECK(!ok);
+    CHECK(message.find("already registered") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -305,5 +355,7 @@ int main()
     TestFailedLoginDoesNotExchange();
     TestLoginFailureKeepsTheServerMessage();
     TestSignUpRequestShape();
+    TestEmptyTwoHundredIsMalformed();
+    TestNoContentMeansAlreadyRegistered();
     return testing::Report();
 }

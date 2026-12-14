@@ -278,7 +278,16 @@ RequestId Send(Client& client, const typename Def::Request& request,
             // trip MSVC's C4127 and the branch is genuinely compiled out for a definition
             // that cannot be empty.
             if constexpr (AllowsEmptyResponse<Def>::value) {
-                if (completion.status_code == 204 || completion.body.empty()) {
+                // **A 204 is the documented empty success; an empty 200 is not.** Treating
+                // any empty body as success meant an empty 200 reached `NormalizeResponse`
+                // as "nothing happened" and was reported as a success - for the white-label
+                // sign-up that is a sign-up that did not happen, reported as one that did.
+                //
+                // A 204 is the server saying "done, nothing to return". A 200 with no body
+                // is the server saying "here is your answer" and then not sending one, which
+                // is a contract violation rather than a success.
+                const bool empty_success = completion.status_code == 204;
+                if (empty_success) {
                     typename Def::Response response;
 
                     RawResponse raw;
@@ -292,6 +301,10 @@ RequestId Send(Client& client, const typename Def::Request& request,
                                                                completion.body));
                     return;
                 }
+
+                // An empty body on any other status falls through to the parser, which
+                // reports `MalformedResponse` - the honest answer, because a definition that
+                // opted into empty responses still expected a body here.
             }
 
             Result<JsonValue> parsed = ParseJson(completion.body);

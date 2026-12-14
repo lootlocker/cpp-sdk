@@ -35,7 +35,10 @@ Config MakeConfig()
 {
     Config config;
     config.domain_key   = "testdomain";
-    config.game_key     = "testgamekey";
+    // **`game_api_key`, not `game_key`.** Steam is the path that takes the API key, and a
+    // Steam-only configuration has `game_key` empty. A test that populated `game_key` would
+    // pass while the real configuration sent an empty key - which is exactly what happened.
+    config.game_api_key = "testgamekey";
     config.game_version = "1.0.0";
     return config;
 }

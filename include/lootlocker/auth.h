@@ -195,7 +195,7 @@ RequestId SignUpWhiteLabel(Client& ll, const WhiteLabelCredentials& credentials,
 //
 // **The SDK takes a ticket; it does not obtain one** (D6). Getting the ticket means linking
 // Steamworks and running Steam, which is the host job - the SDK has no provider interface
-// and no opinion about where the string came from. `examples/steamworks_ticket.cpp` shows
+// and no opinion about where the string came from. `examples/steam_auth.cpp` shows
 // the host side.
 //
 // **No refresh token is issued on this path**, so `Session::refresh_token` is empty and there

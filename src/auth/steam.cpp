@@ -99,7 +99,7 @@ RequestId StartSteamSessionWithAppId(Client& ll, const std::string& steam_ticket
     detail::InstallSessionRecovery(ll);
 
     core::SteamSessionRequest request;
-    request.game_api_key = config.game_key;
+    request.game_api_key = config.game_api_key;
     request.steam_ticket = steam_ticket;
     request.steam_app_id = steam_app_id;
     request.game_version = config.game_version;

@@ -59,7 +59,10 @@ int main()
 {
     lootlocker::Config config;
     config.domain_key   = "your-domain-key";
-    config.game_key     = "your-game-key";
+    // **`game_api_key`, not `game_key`.** Steam is the path that takes the API key, and a
+    // Steam-only configuration leaves `game_key` empty. Filling the wrong field here would
+    // teach adopters a configuration that cannot authenticate.
+    config.game_api_key = "your-game-api-key";
     config.game_version = "1.0.0";
 
     lootlocker::Client client(config);
