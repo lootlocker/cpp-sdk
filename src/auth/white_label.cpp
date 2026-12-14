@@ -43,8 +43,17 @@ struct WhiteLabelLoginRequest {
     // request.** The definition has no access to the client, and the login endpoint is the
     // one place these two headers are read, so they travel with the request rather than
     // becoming default headers on every call (T13).
+    //
+    // **`domain_key` comes from the config, not from the caller** (owner, 2026-12-14). It is
+    // a client-wide value, and a per-call override would let a caller send a request to a
+    // domain the client was not configured for.
+    //
+    // **`is_development` is hardcoded true** (owner, 2026-12-14). The backend has moved to
+    // serving the development environment for all active customers, and only supports live
+    // mode for legacy games that are no longer updated. Exposing the flag would let a new
+    // game opt into a mode the backend no longer maintains.
     std::string domain_key;
-    bool        is_development = false;
+    bool        is_development = true;
 };
 
 void to_json(JsonBuilder& b, const WhiteLabelLoginRequest& in)
@@ -125,8 +134,9 @@ struct WhiteLabelSignUpRequest {
     std::string email;
     std::string password;
 
+    // From the config, and hardcoded true - see `WhiteLabelLoginRequest`.
     std::string domain_key;
-    bool        is_development = false;
+    bool        is_development = true;
 };
 
 void to_json(JsonBuilder& b, const WhiteLabelSignUpRequest& in)
@@ -209,7 +219,7 @@ struct WhiteLabelSessionRequest {
     std::string email;
     std::string token;
     std::string game_version;
-    bool        development_mode = false;
+    bool        development_mode = true;
 
     auth::detail::SessionOptionalsBody optionals;
     bool                               has_optionals = false;
@@ -269,7 +279,7 @@ RequestId RequestWhiteLabelToken(Client& ll, const WhiteLabelCredentials& creds,
     request.email          = creds.email;
     request.password       = creds.password;
     request.domain_key     = config.domain_key;
-    request.is_development = config.is_development;
+    request.is_development = true;
 
     return core::Send<core::WhiteLabelLoginDef>(
         ll, request, [on_done](Result<core::WhiteLabelLoginResponse> result) {
@@ -293,16 +303,19 @@ RequestId StartWhiteLabelSession(Client& ll, const WhiteLabelCredentials& creds,
     detail::InstallSessionRecovery(ll);
 
     core::WhiteLabelSessionRequest request;
-    request.game_key         = config.game_key;
+    request.game_key         = config.game_api_key;
     request.email            = creds.email;
     request.token            = white_label_token;
     request.game_version     = config.game_version;
-    request.development_mode = config.is_development;
+    request.development_mode = true;
 
     // The caller supplied no optionals on this path - the two-step form takes the token and
     // nothing else - so the timezone is still resolved from the config, which is what a game
     // that set `Config::timezone` expects.
-    request.has_optionals = detail::BuildDefaultOptionals(ll, request.optionals);
+    // **No optionals supplied means no `optionals` key on the wire.** The backend applies its
+    // own defaults, and sending a timezone the caller never mentioned would be the SDK
+    // deciding something it was not asked to decide.
+    request.has_optionals = false;
 
     return core::Send<core::WhiteLabelSessionDef>(
         ll, request, [&ll, on_done](Result<Session> result) {
@@ -353,7 +366,7 @@ RequestId SignUpWhiteLabel(Client& ll, const WhiteLabelCredentials& creds,
     request.email          = creds.email;
     request.password       = creds.password;
     request.domain_key     = config.domain_key;
-    request.is_development = config.is_development;
+    request.is_development = true;
 
     return core::Send<core::WhiteLabelSignUpDef>(
         ll, request, [on_done](Result<core::WhiteLabelSignUpResponse> result) {

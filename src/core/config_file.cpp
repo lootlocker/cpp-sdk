@@ -182,9 +182,15 @@ Result<Empty> ApplyJson(const Json& j, Config& config, const std::string& raw)
     }
 
     std::string error;
+    // **Both spellings are accepted in the file**, because the API is inconsistent and a
+    // config written against the old field name should keep working. The SDK has one field;
+    // the file may use either name for it.
+    //
+    // Read separately rather than with `||`: `ReadString` returns true for an *absent* key,
+    // so a short-circuit would stop at the first call and never look for the second spelling.
     const bool ok = ReadString(j, "domain_key", config.domain_key, error)
-                    && ReadString(j, "game_key", config.game_key, error)
                     && ReadString(j, "game_api_key", config.game_api_key, error)
+                    && ReadString(j, "game_key", config.game_api_key, error)
                     && ReadString(j, "game_version", config.game_version, error)
                     && ReadBool(j, "is_development", config.is_development, error)
                     && ReadString(j, "base_url", config.base_url, error)

@@ -52,7 +52,7 @@ Config MakeConfig()
 {
     Config config;
     config.domain_key   = "testdomain";
-    config.game_key     = "testgamekey";
+    config.game_api_key     = "testgamekey";
     config.game_version = "1.0.0";
     return config;
 }
@@ -267,9 +267,16 @@ void TestDefaultsAreOmitted()
     CHECK(sent->body.find("check_dlc") == std::string::npos);
 }
 
-// The timezone falls back to the config and is normalised to an IANA name, because a Windows
-// name sent as-is gets UTC server-side.
-void TestTimezoneResolution()
+// **The SDK sends no timezone unless the caller asked for one** (owner, 2026-12-14).
+//
+// An earlier version resolved the timezone on every session start, so a game that never
+// mentioned a timezone still sent one. Optionals are optional: the backend applies its own
+// default (UTC), and the SDK deciding on the caller's behalf is the mistake this test exists
+// to prevent.
+//
+// A caller that wants the SDK's resolution chain calls `ResolveTimezone` itself and puts the
+// result in `SessionOptionals::timezone`.
+void TestNoTimezoneIsSentUnlessAsked()
 {
     std::shared_ptr<NullStateWriter> keep_alive;
     Config config = MakeConfigWithoutPersistence(keep_alive);
@@ -277,6 +284,33 @@ void TestTimezoneResolution()
 
     Fixture f(config);
     lootlocker::auth::StartGuestSession(*f.client, [](Result<Session>) {});
+    f.client->Update();
+
+    const IHttpTransport::Request* sent = f.Sent();
+    CHECK(sent != nullptr);
+    if (sent != nullptr) {
+        // No `optionals` object at all: the caller expressed no opinion.
+        CHECK(sent->body.find("optionals") == std::string::npos);
+        CHECK(sent->body.find("timezone") == std::string::npos);
+    }
+}
+
+// A caller that supplies a timezone gets it, normalised to an IANA name.
+void TestSuppliedTimezoneIsSent()
+{
+    std::shared_ptr<NullStateWriter> keep_alive;
+    Config config = MakeConfigWithoutPersistence(keep_alive);
+    config.timezone = "W. Europe Standard Time";
+
+    Fixture f(config);
+
+    lootlocker::GuestSessionInputs inputs;
+    lootlocker::SessionOptionals optionals;
+    // **The caller resolves it**, using the public helper - the SDK does not do it for them.
+    optionals.timezone = lootlocker::ResolveTimezone(
+        config.timezone_provider.lock().get(), config.timezone, config.send_timezone);
+    inputs.optionals = optionals;
+    lootlocker::auth::StartGuestSession(*f.client, inputs, [](Result<Session>) {});
     f.client->Update();
 
     const IHttpTransport::Request* sent = f.Sent();
@@ -675,9 +709,10 @@ void TestNoContentIsNotASuccessForRequiredResponse()
     CHECK(!f.client->HasSession());
 }
 
-// The OS timezone is consulted when nothing else supplies one. The first version of the
-// resolver skipped that step, so a normal guest start ignored the machine timezone.
-void TestTimezoneFallsBackToTheSystem()
+// **The OS timezone is not consulted on a session start** (owner, 2026-12-14). It is
+// available through `ResolveTimezone` for a caller that wants it, but the SDK does not decide
+// to send one.
+void TestSystemTimezoneIsNotSentAutomatically()
 {
     std::shared_ptr<NullStateWriter> keep_alive;
     Fixture f(MakeConfigWithoutPersistence(keep_alive));
@@ -691,15 +726,12 @@ void TestTimezoneFallsBackToTheSystem()
         return;
     }
 
-    // Whatever the machine's zone is, a timezone is sent and it is an IANA name rather than
-    // empty - which is what "the OS step ran" means.
-    const std::string timezone = FieldFromBody(sent->body, "timezone");
-    CHECK(!timezone.empty());
-    CHECK(timezone.find('/') != std::string::npos || timezone == "UTC");
+    CHECK(sent->body.find("timezone") == std::string::npos);
 }
 
-// An injected provider wins over the OS.
-void TestInjectedProviderWins()
+// **An injected provider is used when the caller asks for a timezone**, and not otherwise.
+// The provider is a seam for `ResolveTimezone`, not something the SDK consults on its own.
+void TestInjectedProviderIsUsedWhenAsked()
 {
     std::shared_ptr<NullStateWriter> keep_alive;
     Config config = MakeConfigWithoutPersistence(keep_alive);
@@ -711,7 +743,14 @@ void TestInjectedProviderWins()
     config.timezone_provider = provider;
 
     Fixture f(config);
-    lootlocker::auth::StartGuestSession(*f.client, [](Result<Session>) {});
+
+    lootlocker::GuestSessionInputs inputs;
+    lootlocker::SessionOptionals optionals;
+    optionals.timezone = lootlocker::ResolveTimezone(
+        config.timezone_provider.lock().get(), config.timezone, config.send_timezone);
+    inputs.optionals = optionals;
+
+    lootlocker::auth::StartGuestSession(*f.client, inputs, [](Result<Session>) {});
     f.client->Update();
 
     const IHttpTransport::Request* sent = f.Sent();
@@ -762,7 +801,8 @@ int main()
     TestOptionalsAreNested();
     TestOptionalsFields();
     TestDefaultsAreOmitted();
-    TestTimezoneResolution();
+    TestNoTimezoneIsSentUnlessAsked();
+    TestSuppliedTimezoneIsSent();
     TestSendTimezoneFalse();
     TestSuccessfulSession();
     TestMissingRequiredFieldIsAnError();
@@ -770,8 +810,8 @@ int main()
     TestEmptyBodyIsNotASuccess();
     TestNoContentIsNotASuccessForRequiredResponse();
     TestWrongTypeMessage();
-    TestTimezoneFallsBackToTheSystem();
-    TestInjectedProviderWins();
+    TestSystemTimezoneIsNotSentAutomatically();
+    TestInjectedProviderIsUsedWhenAsked();
     TestGuestIdentifierIsReusedAcrossRestarts();
     TestStagingIdentifierIsConsumed();
     TestExplicitIdentifierWinsAndPersists();

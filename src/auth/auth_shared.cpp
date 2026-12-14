@@ -41,9 +41,9 @@ std::string ResolveSessionTimezone(Client& ll, const SessionOptionals& optionals
                            config.send_timezone);
 }
 
-bool BuildOptionals(Client& ll, const SessionOptionals& in, SessionOptionalsBody& out)
+bool BuildOptionals(const SessionOptionals& in, SessionOptionalsBody& out)
 {
-    out.timezone             = ResolveSessionTimezone(ll, in);
+    out.timezone             = in.timezone;
     out.player_name          = in.player_name;
     out.auto_create_profile  = in.auto_create_profile;
     out.check_dlc            = in.check_dlc;
@@ -52,15 +52,6 @@ bool BuildOptionals(Client& ll, const SessionOptionals& in, SessionOptionalsBody
 
     return !out.timezone.empty() || !out.player_name.empty() || !out.auto_create_profile ||
            out.check_dlc || !out.referral_code.empty() || !out.referral_program_key.empty();
-}
-
-bool BuildDefaultOptionals(Client& ll, SessionOptionalsBody& out)
-{
-    // No optionals supplied, but the timezone is still resolved: it is a config-level
-    // concern rather than a per-call one, and a game that set `Config::timezone` expects it
-    // to be sent.
-    out.timezone = ResolveSessionTimezone(ll, SessionOptionals());
-    return !out.timezone.empty();
 }
 
 void InstallSessionRecovery(Client& ll)

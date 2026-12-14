@@ -37,7 +37,7 @@ Config MakeConfig()
 {
     Config config;
     config.domain_key     = "testdomain";
-    config.game_key       = "testgamekey";
+    config.game_api_key       = "testgamekey";
     config.game_version   = "1.0.0";
     config.is_development = false;
     return config;
@@ -136,7 +136,7 @@ void TestLoginRequestShape()
 
     std::string is_dev;
     CHECK(sent->headers.Get("is-development", is_dev));
-    CHECK(is_dev == "false");
+    CHECK(is_dev == "true");
 
     CHECK(sent->body.find("player@example.com") != std::string::npos);
     CHECK(sent->body.find("hunter2") != std::string::npos);

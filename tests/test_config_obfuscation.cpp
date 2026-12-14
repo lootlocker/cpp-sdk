@@ -147,7 +147,7 @@ void TestPlainJsonConfigStillLoads()
         "{\"domain_key\":\"d\",\"game_key\":\"g\",\"game_version\":\"1.0.0\"}", config);
     CHECK(result.Ok());
     CHECK_EQ(config.domain_key, "d");
-    CHECK_EQ(config.game_key, "g");
+    CHECK_EQ(config.game_api_key, "g");
 }
 
 void TestObfuscatedConfigLoads()
@@ -161,7 +161,7 @@ void TestObfuscatedConfigLoads()
 
     CHECK(result.Ok());
     CHECK_EQ(config.domain_key, "obf-domain");
-    CHECK_EQ(config.game_key, "obf-game");
+    CHECK_EQ(config.game_api_key, "obf-game");
     CHECK_EQ(config.game_version, "2.3.4");
 }
 

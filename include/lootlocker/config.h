@@ -78,9 +78,16 @@ struct Config {
     // https://<domain_key>.api.lootlocker.com.
     std::string domain_key;
 
-    // The Game API key. Guest and white-label sessions take `game_key`; Steam takes
-    // `game_api_key`. The naming difference is real and is in the OAS.
-    std::string game_key;
+    // The Game API key.
+    //
+    // **One field, whatever the wire calls it.** The API is inconsistent - guest and
+    // white-label bodies take `game_key`, Steam takes `game_api_key` - but that is an
+    // inconsistency in the API, not a distinction an adopter should have to know about. It is
+    // one key, and each definition writes it into whichever JSON field its endpoint expects.
+    //
+    // An earlier revision had two fields for this, which meant a Steam-only configuration
+    // could set the wrong one and send an empty key. That is the class of bug a single field
+    // makes impossible.
     std::string game_api_key;
 
     // Sent on every session start. Must be semver.

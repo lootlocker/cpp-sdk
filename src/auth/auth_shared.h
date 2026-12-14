@@ -29,8 +29,12 @@ namespace detail {
 // Steam each embed `Optionals Optionals` tagged `json:"optionals"` in their request body.
 // Verified against `services/gamesession/models.go` rather than inferred from the Unity SDK.
 //
-// The defaults are the backend's, so a field equal to its default is omitted rather than
-// sent - which keeps the body small and makes "the caller did not care" visible on the wire.
+// **Every field is genuinely optional, and a default is omitted rather than sent.** The
+// backend applies its own defaults - UTC for an absent timezone, true for an absent
+// `auto_create_profile` - so sending a value the caller did not ask for is not a convenience,
+// it is the SDK overriding a decision it was not given. An earlier version resolved the
+// timezone automatically on every session start, which meant a game that never mentioned a
+// timezone still sent one; that is the mistake this comment exists to prevent.
 struct SessionOptionalsBody {
     std::string timezone;
     std::string player_name;
@@ -42,26 +46,16 @@ struct SessionOptionalsBody {
 
 void to_json(JsonBuilder& b, const SessionOptionalsBody& in);
 
-// Fills `out` from the caller's optionals, resolving the timezone.
+// Fills `out` from the caller's optionals, and nothing else.
 //
-// **The timezone is resolved even when the caller supplied no optionals at all.** It is a
-// config-level concern rather than a per-call one, and a game that set `Config::timezone`
-// expects it to be sent. Returns whether anything ended up set, which is what decides if the
-// `optionals` object is emitted at all.
-bool BuildOptionals(Client& ll, const SessionOptionals& in, SessionOptionalsBody& out);
-
-// The same, for a caller that supplied no optionals.
-bool BuildDefaultOptionals(Client& ll, SessionOptionalsBody& out);
-
-// The timezone to send, or empty for "send none".
+// **No timezone resolution here.** A caller that wants one sets `SessionOptionals::timezone`
+// itself, using the public `ResolveTimezone` helper if it wants the SDK's chain. The SDK does
+// not decide on the caller's behalf.
 //
-// **Delegates to the public `ResolveTimezone` helper** rather than reimplementing the chain.
-// The first version did reimplement it and skipped the OS step, so a normal guest start
-// ignored the machine timezone entirely - which is the bug the helper exists to prevent.
-//
-// The caller's option wins over `Config::timezone`, because a per-call value is more specific
-// than a per-client one.
-std::string ResolveSessionTimezone(Client& ll, const SessionOptionals& optionals);
+// Returns whether anything ended up set, which is what decides if the `optionals` object is
+// emitted at all. A caller that supplied nothing gets `false`, and the request carries no
+// `optionals` key - which is the honest representation of "I have no opinion".
+bool BuildOptionals(const SessionOptionals& in, SessionOptionalsBody& out);
 
 // Installs the recovery hook on the client.
 //

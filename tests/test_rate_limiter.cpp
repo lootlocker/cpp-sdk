@@ -341,7 +341,7 @@ void TestNonDivisiblePolicyIsRejected()
 
     Config full;
     full.domain_key = "1g9glch3";
-    full.game_key = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
+    full.game_api_key = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
     full.game_version = "1.2.1";
     full.rate_limit = config;
 
@@ -363,7 +363,7 @@ void TestOverflowingBucketCountIsRejected()
 
     Config full;
     full.domain_key = "1g9glch3";
-    full.game_key = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
+    full.game_api_key = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
     full.game_version = "1.2.1";
     full.rate_limit = config;
 

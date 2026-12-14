@@ -90,6 +90,7 @@ namespace {
 // Both overloads differ only in whether an app ID is sent, so the body is built once.
 RequestId StartSteamSessionWithAppId(Client& ll, const std::string& steam_ticket,
                                      const std::string& steam_app_id,
+                                     const std::optional<SessionOptionals>& optionals,
                                      SessionCallback on_done)
 {
     const Config& config = ll.GetConfig();
@@ -104,10 +105,14 @@ RequestId StartSteamSessionWithAppId(Client& ll, const std::string& steam_ticket
     request.steam_app_id = steam_app_id;
     request.game_version = config.game_version;
 
-    // No inputs struct on this path: the sketched signature takes the ticket and nothing
-    // else, so the timezone is resolved from the config, which is what a game that set
-    // `Config::timezone` expects.
-    request.has_optionals = detail::BuildDefaultOptionals(ll, request.optionals);
+    // **Steam takes optionals like every other session start.** An earlier version resolved
+    // the timezone from the config and sent it unconditionally, which meant a game that never
+    // mentioned a timezone still sent one - the SDK deciding something it was not asked to
+    // decide. A caller that wants a timezone sets it here, using `ResolveTimezone` if it wants
+    // the SDK's chain.
+    if (optionals.has_value()) {
+        request.has_optionals = detail::BuildOptionals(*optionals, request.optionals);
+    }
 
     return core::Send<core::SteamSessionDef>(
         ll, request, [&ll, on_done](Result<Session> result) {
@@ -126,13 +131,30 @@ RequestId StartSteamSessionWithAppId(Client& ll, const std::string& steam_ticket
 RequestId StartSteamSession(Client& ll, const std::string& steam_ticket,
                             SessionCallback on_done)
 {
-    return StartSteamSessionWithAppId(ll, steam_ticket, std::string(), std::move(on_done));
+    return StartSteamSessionWithAppId(ll, steam_ticket, std::string(), std::nullopt,
+                                      std::move(on_done));
 }
 
 RequestId StartSteamSession(Client& ll, const std::string& steam_ticket,
                             const std::string& steam_app_id, SessionCallback on_done)
 {
-    return StartSteamSessionWithAppId(ll, steam_ticket, steam_app_id, std::move(on_done));
+    return StartSteamSessionWithAppId(ll, steam_ticket, steam_app_id, std::nullopt,
+                                      std::move(on_done));
+}
+
+RequestId StartSteamSession(Client& ll, const std::string& steam_ticket,
+                            const SessionOptionals& optionals, SessionCallback on_done)
+{
+    return StartSteamSessionWithAppId(ll, steam_ticket, std::string(), optionals,
+                                      std::move(on_done));
+}
+
+RequestId StartSteamSession(Client& ll, const std::string& steam_ticket,
+                            const std::string& steam_app_id, const SessionOptionals& optionals,
+                            SessionCallback on_done)
+{
+    return StartSteamSessionWithAppId(ll, steam_ticket, steam_app_id, optionals,
+                                      std::move(on_done));
 }
 
 } // namespace auth

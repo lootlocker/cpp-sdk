@@ -177,16 +177,19 @@ RequestId StartGuestSession(Client& ll, const GuestSessionInputs& inputs,
     detail::InstallSessionRecovery(ll);
 
     core::GuestSessionRequest request;
-    request.game_key          = config.game_key;
+    request.game_key          = config.game_api_key;
     request.game_version      = config.game_version;
     request.platform          = Platform::Guest;
     request.player_identifier = ResolveGuestIdentifier(ll, inputs);
 
     if (inputs.optionals.has_value()) {
         request.has_optionals =
-            detail::BuildOptionals(ll, *inputs.optionals, request.optionals);
+            detail::BuildOptionals(*inputs.optionals, request.optionals);
     } else {
-        request.has_optionals = detail::BuildDefaultOptionals(ll, request.optionals);
+        // **No optionals supplied means no `optionals` key on the wire.** The backend applies
+        // its own defaults, and sending a timezone the caller never mentioned would be the
+        // SDK deciding something it was not asked to decide.
+        request.has_optionals = false;
     }
 
     return core::Send<core::GuestSessionDef>(        ll, request, [&ll, on_done](Result<Session> result) {

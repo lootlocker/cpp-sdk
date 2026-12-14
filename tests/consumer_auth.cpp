@@ -22,7 +22,7 @@ int main()
 
     lootlocker::Config config;
     config.domain_key   = "consumer-domain";
-    config.game_key     = "consumer-game";
+    config.game_api_key     = "consumer-game";
     config.game_version = "1.0.0";
 
     // **Recovery is on by default**, so this is the whole of what a game that authenticates

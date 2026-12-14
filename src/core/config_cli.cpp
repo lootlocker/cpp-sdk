@@ -44,7 +44,7 @@ bool ApplyOne(const std::string& arg, const std::string& next, bool has_next, Co
 
     const Flag flags[] = {
         {"domain-key", &config.domain_key},
-        {"game-key", &config.game_key},
+        {"game-key", &config.game_api_key},
         {"game-api-key", &config.game_api_key},
         {"game-version", &config.game_version},
         {"base-url", &config.base_url},

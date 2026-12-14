@@ -263,7 +263,7 @@ Config MakeConfig()
 {
     Config config;
     config.domain_key   = "testdomain";
-    config.game_key     = "testgamekey";
+    config.game_api_key     = "testgamekey";
     config.game_version = "1.0.0";
     return config;
 }
