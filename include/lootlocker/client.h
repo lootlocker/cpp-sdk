@@ -120,6 +120,19 @@ public:
     // response arrives.
     void SetSession(const Session& session);
 
+    // The same, with the guest identifier the session belongs to.
+    //
+    // **The identifier travels with the session, not through a shared slot** (T9h). A guest
+    // start knows which identifier it sent, so it passes it here and the record is joined to
+    // the right account. An earlier version staged the identifier under one client-wide key
+    // and consumed whatever was there when a response arrived, so two overlapping guest
+    // starts could cross their identifiers - attaching the wrong one to a player, which is
+    // the exact failure D8 exists to prevent.
+    //
+    // **An empty `guest_identifier` means "not a guest"**, which is what white label and
+    // Steam pass. It does not clear an identifier the record already has.
+    void SetSession(const Session& session, const std::string& guest_identifier);
+
     // Clears the session. Does not call the API - `auth::EndSession` is the call that ends
     // a session server-side.
     void ClearSession();

@@ -337,6 +337,11 @@ const Session& Client::GetSession() const
 
 void Client::SetSession(const Session& session)
 {
+    SetSession(session, std::string());
+}
+
+void Client::SetSession(const Session& session, const std::string& guest_identifier)
+{
     core::PlayerRecord record;
     record.player_ulid = session.player_ulid;
     record.session     = session;
@@ -349,27 +354,18 @@ void Client::SetSession(const Session& session)
         record.white_label_token = existing->white_label_token;
     }
 
-    // **The staging identifier is carried into the record and then consumed.**
-    // `auth::StartGuestSession` writes it under the flat key before the request is sent,
-    // because the ULID is not known until the response arrives - so this is the first moment
-    // the two can be joined.
+    // **The identifier comes from the caller, not from a shared slot** (T9h).
     //
-    // **Erasing it is what makes a second guest start a new account.** Leaving it in place
-    // meant the next start read the same identifier and silently logged back in as the first
-    // player, so two local guests could never coexist. It is erased only after a successful
-    // read, so a failed authentication leaves it intact for the retry.
+    // The caller is the auth path that sent the request, so it knows which identifier that
+    // request carried. An earlier version staged it under one client-wide key and consumed
+    // whatever was there when a response arrived - so two overlapping guest starts could
+    // cross their identifiers, and the wrong one would be attached to a player.
     //
-    // The record's own value wins when it already has one: a restored player's identifier is
-    // the one its account was created with, and the flat key may since have been overwritten
-    // by a different guest start.
-    if (record.guest_identifier.empty()) {
-        if (std::shared_ptr<IStateWriter> writer = m_impl->ResolveStateWriter()) {
-            std::string staged;
-            if (writer->GetString(core::kGuestIdentifierKey, staged) && !staged.empty()) {
-                record.guest_identifier = staged;
-                writer->Erase(core::kGuestIdentifierKey);
-            }
-        }
+    // **The record's own value still wins when it already has one.** A restored player's
+    // identifier is the one its account was created with, and a later session for the same
+    // player must not overwrite it with a different one.
+    if (record.guest_identifier.empty() && !guest_identifier.empty()) {
+        record.guest_identifier = guest_identifier;
     }
 
     m_impl->players->Save(record);
