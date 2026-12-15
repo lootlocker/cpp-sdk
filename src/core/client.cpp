@@ -194,8 +194,7 @@ std::weak_ptr<Logger> ResolveLogger(const Config& config, std::shared_ptr<Logger
 } // namespace
 
 Client::Client(const Config& config) : m_impl(new Impl())
-{
-    m_impl->config = config;
+{    m_impl->config = config;
     m_impl->owner  = this;
     m_impl->config_error = ValidateConfig(config);
     m_impl->instance_identifier = MakeInstanceIdentifier();
@@ -322,12 +321,9 @@ Client::Client(const Config& config) : m_impl(new Impl())
     };
 
     m_impl->executor.reset(new core::Executor(settings));
-}
 
-Client::Client(const Config& config, Scheduler& scheduler) : Client(config)
-{
-    // Delegating, so the two constructors cannot drift: a client with a scheduler is the same
-    // client, plus a driver.
+    // **The driver, resolved from the config like every other seam** (D5). Empty means
+    // caller-pumped, which is the default and the only value that starts no thread.
     //
     // **The client registers the scheduler, not the other way round.** `Attach` is a virtual
     // an adopter implements, and an implementation that starts its own ticker without calling
@@ -342,8 +338,14 @@ Client::Client(const Config& config, Scheduler& scheduler) : Client(config)
     // caller-pumped `Update()` calls - believing it is driven when it is not - and destroying
     // B would call `Detach()` and stop A's scheduler. So a refusal is rolled back, and B stays
     // caller-pumped, which is the honest outcome.
-    if (AttachScheduler(scheduler) && !scheduler.Attach(*this)) {
-        DetachScheduler(scheduler);
+    //
+    // **A `weak_ptr`, so a scheduler the adopter has already destroyed is simply absent.** The
+    // client falls back to caller-pumped rather than dereferencing freed memory - the same
+    // treatment the transport and state writer get.
+    if (std::shared_ptr<Scheduler> scheduler = config.scheduler.lock()) {
+        if (AttachScheduler(*scheduler) && !scheduler->Attach(*this)) {
+            DetachScheduler(*scheduler);
+        }
     }
 }
 

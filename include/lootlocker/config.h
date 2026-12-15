@@ -19,6 +19,7 @@ namespace lootlocker {
 
 class IStateWriter;
 class IHttpTransport;
+class Scheduler;
 class TimezoneProvider;
 
 // The execution queue's policy (D25). Ported from the Unreal SDK's behaviour, not its
@@ -109,6 +110,24 @@ struct Config {
     // clients in one process are legal (D20), but they need two writers.
     std::weak_ptr<IStateWriter>    state_writer;      // default is FileStateWriter
     std::weak_ptr<IHttpTransport> transport;         // default is the libcurl one
+
+    // The driver, when the adopter has no loop of their own (D5).
+    //
+    // **Empty means caller-pumped, and that is the default.** This is the one seam whose
+    // default is *absence* rather than an implementation: an implicit thread inside a game
+    // library is the support incident D5 exists to prevent, so the SDK never constructs a
+    // scheduler on the adopter's behalf. `BuiltInScheduler` is available to name, not applied
+    // by default.
+    //
+    // **A `weak_ptr` for the same reason as the other four.** The adopter owns the scheduler;
+    // the SDK only observes it. If the adopter's scheduler dies while the client is alive,
+    // `lock()` returns null and the client falls back to being caller-pumped rather than
+    // dereferencing freed memory.
+    //
+    // **One scheduler drives one client.** Two clients naming the same scheduler is refused
+    // by the second one, which stays caller-pumped - the same two-loops-one-queue mistake as
+    // two schedulers on one client (R15), seen from the other side.
+    std::weak_ptr<Scheduler> scheduler;
 
     // The least-verbose level the SDK emits (D26).
     //

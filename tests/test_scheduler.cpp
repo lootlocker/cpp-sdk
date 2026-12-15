@@ -54,6 +54,27 @@
 #include <mach/mach.h>
 #endif
 
+// **The gate, reached through the test-only friend.** The handshake is private now that the
+// scheduler is named in `Config`, but a second scheduler's refusal is only observable through
+// the gate - `IsRunning()` says whether a thread started, not whether the client accepted the
+// driver. This is the smallest surface that keeps the assertion possible.
+//
+// **In `lootlocker`, because that is where `client.h`'s friend declaration names it.** A type
+// at global scope would not match, and one in an anonymous namespace would have internal
+// linkage and not match either.
+namespace lootlocker {
+struct SchedulerTestAccess {
+    static bool Attach(Client& client, Scheduler& scheduler)
+    {
+        return client.AttachScheduler(scheduler);
+    }
+    static void Detach(Client& client, Scheduler& scheduler)
+    {
+        client.DetachScheduler(scheduler);
+    }
+};
+} // namespace lootlocker
+
 namespace {
 
 using lootlocker::BuiltInScheduler;
@@ -281,19 +302,20 @@ Config MakeConfig()
 struct Driven {
     std::shared_ptr<ThreadSafeTransport> transport;
     std::shared_ptr<NullStateWriter>     writer;
-    std::unique_ptr<BuiltInScheduler>    scheduler;
+    std::shared_ptr<BuiltInScheduler>    scheduler;
     std::unique_ptr<Client>              client;
 
     explicit Driven(std::chrono::milliseconds interval = std::chrono::milliseconds(1))
     {
         transport   = std::make_shared<ThreadSafeTransport>();
         writer      = std::make_shared<NullStateWriter>();
-        scheduler.reset(new BuiltInScheduler(interval));
+        scheduler   = std::make_shared<BuiltInScheduler>(interval);
 
         Config config       = MakeConfig();
         config.transport    = transport;
         config.state_writer = writer;
-        client.reset(new Client(config, *scheduler));
+        config.scheduler    = scheduler;
+        client.reset(new Client(config));
     }
 };
 
@@ -514,19 +536,20 @@ void TestCustomSchedulerIsRegisteredByTheClient()
     // **Declared before the client, so it outlives it.** The client's destructor calls
     // `Detach()` on whatever it registered, and a scheduler destroyed first would leave the
     // client holding a dangling pointer.
-    NaiveScheduler scheduler;
+    std::shared_ptr<NaiveScheduler> scheduler = std::make_shared<NaiveScheduler>();
     BuiltInScheduler second;
 
     Config config       = MakeConfig();
     config.transport    = transport;
     config.state_writer = writer;
-    Client client(config, scheduler);
+    config.scheduler    = scheduler;
+    Client client(config);
 
-    CHECK(scheduler.attached);
+    CHECK(scheduler->attached);
 
     // **The client knows it is driven**, so a second scheduler is refused even though the
     // first never registered itself.
-    CHECK(!client.AttachScheduler(second));
+    CHECK(!lootlocker::SchedulerTestAccess::Attach(client, second));
     CHECK(!second.IsRunning());
 
     // And the host's own loop is refused, which is the gate that would otherwise be skipped.
@@ -551,19 +574,20 @@ void TestSchedulerDrivingOneClientRefusesAnother()
 
     // **Declared before both clients, so it outlives them.** Each client's destructor calls
     // `Detach()` on whatever it registered.
-    BuiltInScheduler scheduler;
+    std::shared_ptr<BuiltInScheduler> scheduler = std::make_shared<BuiltInScheduler>();
 
     Config config       = MakeConfig();
     config.transport    = transport;
     config.state_writer = writer;
+    config.scheduler    = scheduler;
 
-    Client first(config, scheduler);
-    CHECK(scheduler.IsRunning());
+    Client first(config);
+    CHECK(scheduler->IsRunning());
 
     {
         // The same scheduler, a second client. `Attach` refuses, and the registration the
         // constructor just made is rolled back.
-        Client second(config, scheduler);
+        Client second(config);
 
         // **The second client is caller-pumped**, so its own `Update()` is accepted rather than
         // refused. If the registration had survived, the gate would refuse the very thread that
@@ -577,13 +601,13 @@ void TestSchedulerDrivingOneClientRefusesAnother()
         // **The gate is free**, so a different scheduler could take it. That is the proof the
         // registration was rolled back rather than left installed.
         BuiltInScheduler replacement;
-        CHECK(second.AttachScheduler(replacement));
-        second.DetachScheduler(replacement);
+        CHECK(lootlocker::SchedulerTestAccess::Attach(second, replacement));
+        lootlocker::SchedulerTestAccess::Detach(second, replacement);
     }
 
     // **The first client's scheduler is still running.** Destroying the second client must not
     // have stopped it - that is the damage an un-rolled-back registration does.
-    CHECK(scheduler.IsRunning());
+    CHECK(scheduler->IsRunning());
 }
 
 // Two schedulers on one client is refused, and the refusal costs no thread.
@@ -628,11 +652,11 @@ void TestTwoSchedulersAreRefused()
 
     // The client's own gate says the same thing, which is the check a second scheduler cannot
     // fake: it is asked, not told.
-    CHECK(!driven.client->AttachScheduler(second));
+    CHECK(!lootlocker::SchedulerTestAccess::Attach(*driven.client, second));
 
     // Re-attaching the scheduler that is already installed is a no-op that succeeds, so a
     // scheduler used twice does not look like an error.
-    CHECK(driven.client->AttachScheduler(*driven.scheduler));
+    CHECK(lootlocker::SchedulerTestAccess::Attach(*driven.client, *driven.scheduler));
 }
 
 // The host's own loop is refused too, with a scheduler attached (R15).
@@ -751,15 +775,16 @@ void TestDestroyingTheClientStopsTheScheduler()
     std::shared_ptr<ThreadSafeTransport> transport = std::make_shared<ThreadSafeTransport>();
     std::shared_ptr<NullStateWriter>     writer    = std::make_shared<NullStateWriter>();
 
-    BuiltInScheduler scheduler;
+    std::shared_ptr<BuiltInScheduler> scheduler = std::make_shared<BuiltInScheduler>();
 
     {
         Config config       = MakeConfig();
         config.transport    = transport;
         config.state_writer = writer;
-        Client client(config, scheduler);
+        config.scheduler    = scheduler;
+        Client client(config);
 
-        CHECK(scheduler.IsRunning());
+        CHECK(scheduler->IsRunning());
 
 #if defined(LOOTLOCKER_TEST_HAVE_AUTH)
         lootlocker::auth::StartGuestSession(client, [](Result<Session>) {});
@@ -769,7 +794,7 @@ void TestDestroyingTheClientStopsTheScheduler()
 
     // **The client's destructor detached the scheduler.** Without that the scheduler would
     // still be ticking a freed client, and the next thing to happen would be a crash.
-    CHECK(!scheduler.IsRunning());
+    CHECK(!scheduler->IsRunning());
 
 #if defined(LOOTLOCKER_TEST_HAVE_AUTH)
     // The transport saw exactly one request: no tick ran after the client was destroyed.
@@ -799,14 +824,17 @@ void TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick()
     std::shared_ptr<ThreadSafeTransport> transport = std::make_shared<ThreadSafeTransport>();
     std::shared_ptr<NullStateWriter>     writer    = std::make_shared<NullStateWriter>();
 
-    // **A `unique_ptr`, so the callback can destroy it.** The scheduler must outlive the client
-    // in the ordinary case, but here the whole point is that it does not.
-    std::unique_ptr<BuiltInScheduler> scheduler(new BuiltInScheduler());
+    // **A `shared_ptr`, so the callback can destroy it.** The scheduler must outlive the client
+    // in the ordinary case, but here the whole point is that it does not - and the config holds
+    // it weakly, so destroying it is exactly the "adopter's object died" case the seam is
+    // shaped for.
+    std::shared_ptr<BuiltInScheduler> scheduler = std::make_shared<BuiltInScheduler>();
 
     Config config       = MakeConfig();
     config.transport    = transport;
     config.state_writer = writer;
-    Client client(config, *scheduler);
+    config.scheduler    = scheduler;
+    Client client(config);
 
     CHECK(scheduler->IsRunning());
 
@@ -829,7 +857,7 @@ void TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick()
         // Asked after the destruction, so it is the state `Detach` left behind. A different
         // scheduler must not be able to take the gate yet.
         BuiltInScheduler probe;
-        gate_held_during_callback = !client.AttachScheduler(probe);
+        gate_held_during_callback = !lootlocker::SchedulerTestAccess::Attach(client, probe);
 
         std::lock_guard<std::mutex> lock(mutex);
         called = true;
@@ -857,7 +885,7 @@ void TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick()
     const auto deadline = std::chrono::steady_clock::now() + kTimeout;
     BuiltInScheduler replacement;
     for (;;) {
-        if (client.AttachScheduler(replacement)) {
+        if (lootlocker::SchedulerTestAccess::Attach(client, replacement)) {
             released = true;
             break;
         }
@@ -868,7 +896,7 @@ void TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick()
     }
     CHECK(released);
     if (released) {
-        client.DetachScheduler(replacement);
+        lootlocker::SchedulerTestAccess::Detach(client, replacement);
     }
 }
 #endif // LOOTLOCKER_TEST_HAVE_AUTH

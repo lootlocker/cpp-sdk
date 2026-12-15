@@ -49,15 +49,12 @@ public:
     // A client with an invalid config is inert: `Update()` returns false, every request is
     // rejected with `InvalidConfig`, and nothing is sent. That is deliberate - a game that
     // ships a bad config gets a clear error in its log rather than a crash at startup.
-    explicit Client(const Config& config);
-
-    // The opt-in driver (D5). **This is the only constructor that starts a thread**, and it
-    // starts one only because the adopter named a scheduler. The plain constructor above
-    // starts nothing.
     //
-    // The scheduler is attached before this returns, so a request submitted immediately after
-    // construction is already being driven.
-    Client(const Config& config, Scheduler& scheduler);
+    // **The driver is named in the config, not here** (D5). `Config::scheduler` is the seam,
+    // the same shape as `transport` and `state_writer`: an interface the adopter can override,
+    // with an internal implementation available to name. Empty means caller-pumped, which is
+    // the default and the only value that starts no thread.
+    explicit Client(const Config& config);
 
     ~Client();
 
@@ -92,6 +89,36 @@ public:
     // Handlers fire from `Update()` (D5), never from inside a request.
     EventSystem& Events();
 
+    // Registers a scheduler as this client's driver, returning false when one is already
+    // attached (R15).
+    //
+    // **The client decides, not the scheduler.** Only the client knows whether something else
+    // already ticks it, so this is the gate: a scheduler that is refused starts no thread at
+    // all. Attaching the same scheduler twice is a no-op that returns true.
+    //
+    // **Not for adopters.** It is public because `Scheduler` implementations have to reach it
+    // and `src/` is not on an adopter's include path (D18), the same reason
+    // `SetSessionRecoveryHook` is. An adopter names a scheduler in the constructor.
+    bool AttachScheduler(Scheduler& scheduler);
+
+    // Releases a scheduler, if it is the one attached. Called by the scheduler's own
+    // `Detach`, and by the client's destructor.
+    //
+    // **Not for adopters**, for the same reason as `AttachScheduler`.
+    void DetachScheduler(Scheduler& scheduler);
+
+    // Clears the driver gate without naming a scheduler.
+    //
+    // **For the one case where the scheduler object is already gone.** A scheduler that
+    // detaches itself from inside a callback cannot join its own thread, so it defers the
+    // release to the tick thread - and by the time that thread exits, the scheduler may have
+    // been destroyed. Naming it would be a dangling pointer, so the release is by identity
+    // alone: the gate is cleared, and the next `AttachScheduler` can take it.
+    //
+    // **Not for adopters**, for the same reason as `AttachScheduler`.
+    void ReleaseSchedulerGate();
+
+||||||| parent of c3e5360 (Move the scheduler seam into Config)
     // Registers a scheduler as this client's driver, returning false when one is already
     // attached (R15).
     //
@@ -352,12 +379,53 @@ private:
     // to see it and `IsValid()` is the question they actually want to ask.
     std::weak_ptr<bool> GetLivenessToken() const;
 
+    // Registers a scheduler as this client's driver, returning false when one is already
+    // attached (R15).
+    //
+    // **The client decides, not the scheduler.** Only the client knows whether something else
+    // already ticks it, so this is the gate: a scheduler that is refused starts no thread at
+    // all. Attaching the same scheduler twice is a no-op that returns true.
+    //
+    // **Private, because the adopter names a scheduler in `Config`.** The handshake is between
+    // the client and the scheduler, and neither is the adopter's business - which is what
+    // moving the seam into `Config` bought.
+    bool AttachScheduler(Scheduler& scheduler);
+
+    // Releases a scheduler, if it is the one attached. Called by the scheduler's own
+    // `Detach`, and by the client's destructor.
+    void DetachScheduler(Scheduler& scheduler);
+
+    // Clears the driver gate without naming a scheduler.
+    //
+    // **For the one case where the scheduler object is already gone.** A scheduler that
+    // detaches itself from inside a callback cannot join its own thread, so it defers the
+    // release to the tick thread - and by the time that thread exits, the scheduler may have
+    // been destroyed. Naming it would be a dangling pointer, so the release is by identity
+    // alone: the gate is cleared, and the next `AttachScheduler` can take it.
+    void ReleaseSchedulerGate();
+
     // The correct form: the function is declared in `core` above, so the friend
     // declaration names it qualified rather than declaring a new one in this scope.
     friend core::Executor& core::GetExecutor(Client& client);
 
     // A `Player` is constructed by the client and needs its liveness token.
     friend class Player;
+
+    // A scheduler calls back into the client to register, release and be released. The
+    // direction is unavoidable: the client owns the gate, and the scheduler is the thing that
+    // has to ask for it.
+    //
+    // **`BuiltInScheduler` is named separately because friendship is not inherited.** A
+    // `friend class Scheduler` would cover only the base's own members, and the built-in one
+    // is where the handshake actually happens.
+    friend class Scheduler;
+    friend class BuiltInScheduler;
+
+    // **The tests assert on the gate directly**, because a second scheduler's refusal is
+    // observable only through it - `IsRunning()` says whether a thread started, not whether
+    // the client accepted the driver. A test-only friend keeps that assertion possible without
+    // putting the handshake back on the public surface.
+    friend struct SchedulerTestAccess;
 
     struct Impl;
     std::unique_ptr<Impl> m_impl;
