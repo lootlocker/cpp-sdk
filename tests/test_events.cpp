@@ -36,6 +36,8 @@ using lootlocker::Empty;
 using lootlocker::EventType;
 using lootlocker::FakeHttpTransport;
 using lootlocker::IHttpTransport;
+using lootlocker::Optional;
+using lootlocker::Player;
 using lootlocker::Result;
 using lootlocker::Session;
 using lootlocker::SessionEvent;
@@ -602,7 +604,92 @@ void TestNoDeliveryAfterClientDestroyed()
     CHECK_EQ_INT(static_cast<long long>(recorder.Count(EventType::SessionStarted)), 1);
 }
 
-// --- the other two events --------------------------------------------------
+// --- the other three events ------------------------------------------------
+
+// **`SessionRestored` fires when a session comes back from disk**, which is the one session
+// transition with no call site: nothing was called to make it happen, so no callback can carry
+// it and no other funnel sees it.
+//
+// **The event is the only way a game learns it is signed in at boot.** A game that restores a
+// session and subscribes to `SessionStarted` would otherwise hear nothing, because a restore
+// is not a start - the session already existed.
+void TestSessionRestoredFiresForASessionFromDisk()
+{
+    Fixture f(MakeConfig(), "restored");
+
+    Recorder recorder;
+    Subscription sub = f.client->Events().Subscribe<SessionEvent>(
+        EventType::SessionRestored, [&recorder](const SessionEvent& e) { recorder(e); });
+
+    // A real session, written through the real auth flow, so the record on disk is the one the
+    // SDK would actually produce.
+    EstablishSession(f);
+    CHECK_EQ_INT(static_cast<long long>(recorder.Count(EventType::SessionRestored)), 0);
+
+    // **A second client over the same file**, which is what a relaunch is. The first client is
+    // destroyed first so the file is closed and the record is what a fresh process would read.
+    f.client.reset();
+
+    std::shared_ptr<FakeHttpTransport> transport = std::make_shared<FakeHttpTransport>();
+    Config config       = MakeConfig();
+    config.transport    = transport;
+    config.state_writer = f.writer;
+    Client relaunched(config);
+
+    Recorder second;
+    Subscription sub2 = relaunched.Events().Subscribe<SessionEvent>(
+        EventType::SessionRestored, [&second](const SessionEvent& e) { second(e); });
+
+    const Optional<Player> player = relaunched.RestoreSession(kUlid);
+    CHECK(player.has_value());
+
+    // **Published, not yet delivered.** `RestoreSession` queues; `Update()` delivers.
+    CHECK_EQ_INT(static_cast<long long>(second.Count(EventType::SessionRestored)), 0);
+
+    relaunched.Update();
+
+    CHECK_EQ_INT(static_cast<long long>(second.Count(EventType::SessionRestored)), 1);
+    CHECK(second.ulids.size() == 1);
+    if (!second.ulids.empty()) {
+        CHECK_EQ(second.ulids[0], std::string(kUlid));
+        // The session is carried, because a restored session is one the client now has.
+        CHECK_EQ(second.tokens[0], std::string("tok-abc"));
+    }
+}
+
+// **A record with no session does not fire `SessionRestored`.** `EndSession` leaves the record
+// behind so the next launch re-authenticates as the same player, and reporting a restore for
+// one would tell a game its player was signed in when they were not.
+void TestRestoreWithoutASessionDoesNotFire()
+{
+    Fixture f(MakeConfig(), "restored-none");
+
+    Recorder recorder;
+    Subscription sub = f.client->Events().Subscribe<SessionEvent>(
+        EventType::SessionRestored, [&recorder](const SessionEvent& e) { recorder(e); });
+
+    EstablishSession(f);
+    f.client->ClearSessionFor(kUlid);
+    f.client->Update();
+    f.client.reset();
+
+    std::shared_ptr<FakeHttpTransport> transport = std::make_shared<FakeHttpTransport>();
+    Config config       = MakeConfig();
+    config.transport    = transport;
+    config.state_writer = f.writer;
+    Client relaunched(config);
+
+    Recorder second;
+    Subscription sub2 = relaunched.Events().Subscribe<SessionEvent>(
+        EventType::SessionRestored, [&second](const SessionEvent& e) { second(e); });
+
+    // The record is still there - that is the point of keeping it - but it has no session.
+    const Optional<Player> player = relaunched.RestoreSession(kUlid);
+    CHECK(player.has_value());
+    relaunched.Update();
+
+    CHECK_EQ_INT(static_cast<long long>(second.Count(EventType::SessionRestored)), 0);
+}
 
 // **`SessionEnded` fires when a session is cleared, and not when there was none.** A failed
 // restore also clears, and reporting an end for a session that never existed would tell a game
@@ -760,6 +847,8 @@ int main()
     TestUnsubscribeAllStopsDelivery();
     TestNoDeliveryAfterClientDestroyed();
     TestSessionEndedFiresOnlyForARealSession();
+    TestSessionRestoredFiresForASessionFromDisk();
+    TestRestoreWithoutASessionDoesNotFire();
     TestStartedAndRefreshedAreDistinct();
     TestHandlerCanUnsubscribeItself();
     TestHandlerCanUnsubscribeAnother();

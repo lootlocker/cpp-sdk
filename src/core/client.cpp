@@ -499,8 +499,27 @@ Optional<Player> Client::RestoreSession(const std::string& player_ulid)
     // hardware.
     m_impl->players->Restore();
 
-    if (m_impl->players->Find(player_ulid) == nullptr) {
+    const core::PlayerRecord* record = m_impl->players->Find(player_ulid);
+    if (record == nullptr) {
         return Optional<Player>();
+    }
+
+    // **`SessionRestored` is published here, and it is the one session event with no call
+    // site.** A session coming back from disk is a real transition - the player is signed in
+    // again - but nothing was called to make it happen, so there is no callback to carry it
+    // and no other funnel that would see it. `SetSession` cannot: it is the write path, and a
+    // restore reads.
+    //
+    // **Only when the record actually has a session.** A record can exist with no session -
+    // that is what `EndSession` leaves behind, so the next launch re-authenticates as the same
+    // player - and reporting a restore for one would tell a game its player was signed in when
+    // they were not.
+    if (record->session.has_value()) {
+        SessionEvent event;
+        event.type        = EventType::SessionRestored;
+        event.player_ulid = player_ulid;
+        event.session     = *record->session;
+        m_impl->events.Publish(event);
     }
 
     return Optional<Player>(Player(*this, player_ulid));
