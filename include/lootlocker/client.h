@@ -110,6 +110,17 @@ public:
     // **Not for adopters**, for the same reason as `AttachScheduler`.
     void DetachScheduler(Scheduler& scheduler);
 
+    // Clears the driver gate without naming a scheduler.
+    //
+    // **For the one case where the scheduler object is already gone.** A scheduler that
+    // detaches itself from inside a callback cannot join its own thread, so it defers the
+    // release to the tick thread - and by the time that thread exits, the scheduler may have
+    // been destroyed. Naming it would be a dangling pointer, so the release is by identity
+    // alone: the gate is cleared, and the next `AttachScheduler` can take it.
+    //
+    // **Not for adopters**, for the same reason as `AttachScheduler`.
+    void ReleaseSchedulerGate();
+
     // The config the client was built with, after validation.
     const Config& GetConfig() const;
 

@@ -48,7 +48,17 @@ public:
     // knows whether something else already ticks it. Registration is part of construction, so
     // an implementation does not have to ask - but one that starts a ticker without being
     // attached is still gated by `Client::Update()`'s thread check.
-    virtual void Attach(Client& client) = 0;
+    //
+    // **Returns whether this scheduler is now driving `client`.** The return value is what
+    // makes attachment transactional, and it exists because a scheduler can refuse for a
+    // reason the client cannot see: one scheduler drives one client, so a scheduler already
+    // attached to client A must refuse client B. Without an answer, B would keep a
+    // registration for a scheduler that is not driving it - so B would reject its own
+    // caller-pumped `Update()` calls, and destroying B would call `Detach()` and stop A's
+    // scheduler. Returning `false` lets the client undo the registration it just made.
+    //
+    // An implementation that starts no thread and simply records the client returns `true`.
+    virtual bool Attach(Client& client) = 0;
 
     // Called by the client once, at destruction, and by the scheduler's own destructor.
     //
@@ -83,15 +93,17 @@ public:
     BuiltInScheduler(const BuiltInScheduler&)            = delete;
     BuiltInScheduler& operator=(const BuiltInScheduler&) = delete;
 
-    // Starts the thread. **Refused when the client is already driven**, in which case no
-    // thread is started and `IsRunning()` stays false - the client decides, because only the
-    // client knows whether something else already ticks it (R15).
+    // Starts the thread. **Refused when this scheduler is already driving another client**,
+    // in which case no thread is started, `IsRunning()` stays false, and `false` is returned
+    // so the client can undo its registration (R15).
     //
-    // The constructor registers the scheduler before calling this, so the check is a no-op for
-    // the accepted one; it is what refuses a scheduler attached outside the constructor.
+    // The constructor registers the scheduler before calling this, so the client-side check is
+    // a no-op for the accepted one; it is what refuses a scheduler attached outside the
+    // constructor.
     //
-    // Idempotent: attaching an already-running scheduler to the same client does nothing.
-    void Attach(Client& client) override;
+    // Idempotent: attaching an already-running scheduler to the same client does nothing and
+    // returns `true`.
+    bool Attach(Client& client) override;
 
     // Stops the thread and joins it. Idempotent.
     void Detach() override;

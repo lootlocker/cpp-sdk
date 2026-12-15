@@ -4,11 +4,16 @@
 // a client with no scheduler starting no thread; two schedulers on one client being refused;
 // and destruction joining cleanly.
 //
-// **Every wait here is on a condition variable, never a sleep.** A `sleep_for` would make the
-// test pass because of a number rather than because of the code, and the whole point of the
-// scheduler is that it is the deterministic driver. Each wait is bounded so a bug fails the
-// test instead of hanging CI.
-
+// **Every wait on the SDK is a bounded condition-variable wait, never a sleep.** A `sleep_for`
+// would make a test pass because of a number rather than because of the code, and the whole
+// point of the scheduler is that it is the deterministic driver. Each wait is bounded so a bug
+// fails the test instead of hanging CI.
+//
+// **The one exception is the process thread count**, and it is an exception because there is
+// nothing to wait on: no condition variable fires when the kernel reaps a joined thread, so
+// the only way to observe "the thread is gone from the process" is to ask again. That check is
+// therefore polled to a bound, and it is paired with a deterministic SDK-level assertion
+// (`IsRunning()` is false) so the test does not rest on the poll alone.
 #include <lootlocker/client.h>
 #include <lootlocker/config.h>
 #include <lootlocker/http_transport.h>
@@ -449,6 +454,16 @@ void TestSchedulerStartsExactlyOneThread()
 
     driven.scheduler->Detach();
 
+    // **The deterministic assertion, and it comes first.** `Detach` joins the thread, so when
+    // it returns the scheduler is not running - that is a fact about the SDK, not about how
+    // quickly the kernel reaps a thread entry, and it is what the test actually rests on.
+    CHECK(!driven.scheduler->IsRunning());
+
+    // **The process-level assertion, polled to a bound.** No condition variable fires when the
+    // kernel reaps a joined thread, so the only way to observe "the thread is gone from the
+    // process" is to ask again. macOS's `task_threads` in particular can still report a joined
+    // thread for a moment. The poll keeps the assertion exact - the count must come back to the
+    // baseline - without asserting on how quickly the kernel updates its own bookkeeping.
     std::size_t stopped = 0;
     const auto  deadline = std::chrono::steady_clock::now() + kTimeout;
     for (;;) {
@@ -479,12 +494,13 @@ struct NaiveScheduler : Scheduler {
     Client* client = nullptr;
     bool    attached = false;
 
-    void Attach(Client& c) override
+    bool Attach(Client& c) override
     {
         // Deliberately does not call `Client::AttachScheduler`. This is the implementation the
         // finding describes: it starts ticking because it was told to, not because it asked.
         client   = &c;
         attached = true;
+        return true;
     }
 
     void Detach() override { client = nullptr; }
@@ -515,6 +531,59 @@ void TestCustomSchedulerIsRegisteredByTheClient()
 
     // And the host's own loop is refused, which is the gate that would otherwise be skipped.
     CHECK(!client.Update());
+}
+
+// **One scheduler cannot drive two clients, and the refused client is left caller-pumped.**
+//
+// This is the transactional half of attachment. A scheduler already driving client A must
+// refuse client B - one scheduler on two clients is the same two-loops-one-queue mistake as
+// two schedulers on one client, seen from the other side. But B has already registered the
+// scheduler by the time `Attach` is asked, so a refusal that is not rolled back leaves B
+// believing it is driven: B would reject its own caller-pumped `Update()` calls, and
+// destroying B would call `Detach()` and stop A's scheduler.
+//
+// **The observable is that B still drives itself.** A registration that was not rolled back
+// makes `Update()` return `false` from the caller's thread, which is exactly the symptom.
+void TestSchedulerDrivingOneClientRefusesAnother()
+{
+    std::shared_ptr<ThreadSafeTransport> transport = std::make_shared<ThreadSafeTransport>();
+    std::shared_ptr<NullStateWriter>     writer    = std::make_shared<NullStateWriter>();
+
+    // **Declared before both clients, so it outlives them.** Each client's destructor calls
+    // `Detach()` on whatever it registered.
+    BuiltInScheduler scheduler;
+
+    Config config       = MakeConfig();
+    config.transport    = transport;
+    config.state_writer = writer;
+
+    Client first(config, scheduler);
+    CHECK(scheduler.IsRunning());
+
+    {
+        // The same scheduler, a second client. `Attach` refuses, and the registration the
+        // constructor just made is rolled back.
+        Client second(config, scheduler);
+
+        // **The second client is caller-pumped**, so its own `Update()` is accepted rather than
+        // refused. If the registration had survived, the gate would refuse the very thread that
+        // is supposed to be driving it - which is the symptom this test exists to catch.
+        //
+        // `Update()` returns `false` because nothing is queued; the point is that it is not the
+        // gate's refusal, which is distinguishable because a refusal logs and returns before
+        // reaching the executor. The direct check is the gate itself, below.
+        second.Update();
+
+        // **The gate is free**, so a different scheduler could take it. That is the proof the
+        // registration was rolled back rather than left installed.
+        BuiltInScheduler replacement;
+        CHECK(second.AttachScheduler(replacement));
+        second.DetachScheduler(replacement);
+    }
+
+    // **The first client's scheduler is still running.** Destroying the second client must not
+    // have stopped it - that is the damage an un-rolled-back registration does.
+    CHECK(scheduler.IsRunning());
 }
 
 // Two schedulers on one client is refused, and the refusal costs no thread.
@@ -712,6 +781,98 @@ void TestDestroyingTheClientStopsTheScheduler()
 #endif
 }
 
+// **A scheduler destroyed from inside a callback does not release the gate until the tick has
+// finished.**
+//
+// This is the self-detach case: the completion callback runs on the tick thread, and destroying
+// the scheduler there means `Detach` cannot join its own thread. The naive fix - release the
+// client's gate immediately - opens a window in which another thread enters the
+// single-threaded executor while the tick thread is still unwinding it, and in which the client
+// can be destroyed, freeing the executor underneath that tick.
+//
+// **The observable is that the client is caller-pumped again afterwards**, which only happens
+// if the deferred release ran. A release that never ran would leave the gate installed for
+// ever, and the client would refuse its own `Update()` calls.
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
+void TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick()
+{
+    std::shared_ptr<ThreadSafeTransport> transport = std::make_shared<ThreadSafeTransport>();
+    std::shared_ptr<NullStateWriter>     writer    = std::make_shared<NullStateWriter>();
+
+    // **A `unique_ptr`, so the callback can destroy it.** The scheduler must outlive the client
+    // in the ordinary case, but here the whole point is that it does not.
+    std::unique_ptr<BuiltInScheduler> scheduler(new BuiltInScheduler());
+
+    Config config       = MakeConfig();
+    config.transport    = transport;
+    config.state_writer = writer;
+    Client client(config, *scheduler);
+
+    CHECK(scheduler->IsRunning());
+
+    std::mutex              mutex;
+    std::condition_variable done;
+    bool                    called = false;
+
+    // **The gate must still be installed while the callback runs.** That is the deferral: the
+    // callback is inside `Update()`, so releasing the gate here would let another thread into
+    // the single-threaded executor while this tick is still unwinding it. A release that
+    // happened immediately would make this `true`, which is the bug the finding describes.
+    bool gate_held_during_callback = false;
+
+    // **The scheduler is destroyed from the callback**, which runs on the tick thread. This is
+    // the natural thing for a one-shot program to do from its last callback, and it is the
+    // path `Detach` cannot join.
+    lootlocker::auth::StartGuestSession(client, [&](Result<Session>) {
+        scheduler.reset();
+
+        // Asked after the destruction, so it is the state `Detach` left behind. A different
+        // scheduler must not be able to take the gate yet.
+        BuiltInScheduler probe;
+        gate_held_during_callback = !client.AttachScheduler(probe);
+
+        std::lock_guard<std::mutex> lock(mutex);
+        called = true;
+        done.notify_all();
+    });
+
+    CHECK(transport->WaitForStarts(1));
+    transport->Complete(transport->First(), 200, kSessionBody);
+
+    bool finished = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        finished = done.wait_for(lock, kTimeout, [&]() { return called; });
+    }
+    CHECK(finished);
+
+    // **The gate was still held inside the callback**, which is what makes the release
+    // deferred rather than immediate.
+    CHECK(gate_held_during_callback);
+
+    // **And it is released once the tick has finished**, which is the other half: a release
+    // that never ran would leave the client gated for ever. Polled to a bound, because the
+    // release happens after `Update()` returns and the callback signalled from inside it.
+    bool released = false;
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    BuiltInScheduler replacement;
+    for (;;) {
+        if (client.AttachScheduler(replacement)) {
+            released = true;
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    CHECK(released);
+    if (released) {
+        client.DetachScheduler(replacement);
+    }
+}
+#endif // LOOTLOCKER_TEST_HAVE_AUTH
+
 } // namespace
 
 int main()
@@ -722,9 +883,13 @@ int main()
     TestAuthFlowWithNoHostLoop();
 #endif
     TestTwoSchedulersAreRefused();
+    TestSchedulerDrivingOneClientRefusesAnother();
     TestCustomSchedulerIsRegisteredByTheClient();
     TestUpdateFromAnotherThreadIsRefused();
     TestDestroyingTheSchedulerReturnsTheClientToTheCaller();
     TestDestroyingTheClientStopsTheScheduler();
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
+    TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick();
+#endif
     return testing::Report();
 }

@@ -336,12 +336,14 @@ Client::Client(const Config& config, Scheduler& scheduler) : Client(config)
     // is therefore part of construction, where the client controls it, and `Attach` is only
     // told that it may start.
     //
-    // **A refused registration means no attach at all.** If something else already drives this
-    // client, the scheduler is not told to start: a scheduler that started anyway would be the
-    // second driver R15 exists to prevent. The client stays caller-pumped, which is the honest
-    // outcome rather than a half-attached one.
-    if (AttachScheduler(scheduler)) {
-        scheduler.Attach(*this);
+    // **Attachment is transactional.** A scheduler can refuse for a reason this client cannot
+    // see: one scheduler drives one client, so a scheduler already attached to client A must
+    // refuse client B. If B kept the registration it just made, B would reject its own
+    // caller-pumped `Update()` calls - believing it is driven when it is not - and destroying
+    // B would call `Detach()` and stop A's scheduler. So a refusal is rolled back, and B stays
+    // caller-pumped, which is the honest outcome.
+    if (AttachScheduler(scheduler) && !scheduler.Attach(*this)) {
+        DetachScheduler(scheduler);
     }
 }
 
@@ -481,6 +483,15 @@ void Client::DetachScheduler(Scheduler& scheduler)
     if (m_impl->scheduler != &scheduler) {
         return;
     }
+
+    m_impl->scheduler            = nullptr;
+    m_impl->driver_thread_known  = false;
+    m_impl->refusal_logged       = false;
+}
+
+void Client::ReleaseSchedulerGate()
+{
+    std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
 
     m_impl->scheduler            = nullptr;
     m_impl->driver_thread_known  = false;
