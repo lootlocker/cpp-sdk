@@ -2,10 +2,20 @@
 
 // The central event system (D22, T11c).
 //
-// **The rule, and it is one sentence: a callback is for the result of a call you made; the
-// event system is for things that happen to you.** A session can expire from any request, at
-// any time, with no call site to attach a callback to - so it is an event, and a game
-// subscribes once and hears about it whichever call triggered it. Nothing appears in both.
+// **The rule: a callback reports the outcome of one call you made; an event reports that
+// something happened in the system, whoever caused it.** A transition caused by your own call
+// is reported by both, and they are not the same thing - the callback carries the HTTP result
+// (status, body, error), the event carries the resulting state. Neither replaces the other.
+//
+// **So an event named `SessionStarted` fires on every session start**, including one the
+// developer asked for. An event that skipped the transitions the caller caused would make its
+// own name a lie, and would leave a game unable to answer "did my login actually take effect"
+// from the event stream alone. This is what the Unity SDK does - `TriggerSessionStarted` is
+// called from every auth path, alongside that path's own callback.
+//
+// **The callback runs first, the event second, in the same frame.** `SetSession` queues the
+// event from inside the completion handler and `Dispatch()` runs after the executor, so a
+// handler that reacts to `SessionStarted` sees the session already stored.
 //
 // **Delivery happens from `Client::Update()`** (D5), like every other callback. `Publish`
 // only queues; nothing is delivered from inside a request, so a handler that submits a
@@ -38,6 +48,7 @@ enum class EventType {
     SessionRefreshed,
     SessionExpired,
     SessionEnded,
+    SessionRestored,
 };
 
 // The base every event carries.
@@ -52,14 +63,13 @@ struct Event {
     EventType    type = EventType::SessionStarted;
     std::int64_t timestamp_ms = 0;
 };
-
 // A session lifecycle event.
 //
-// **`session` is populated for `SessionStarted` and `SessionRefreshed`; `player_ulid` for
-// `SessionExpired` and `SessionEnded`.** An expired session has no session to carry - that is
-// what expired means - and an ended one has just been cleared, so a copy would be a snapshot
-// of something the client no longer has. `player_ulid` is populated on all four, because
-// "which player" is the question a handler asks first in every case.
+// **`session` is populated for `SessionStarted`, `SessionRefreshed` and `SessionRestored`;
+// `player_ulid` for all five.** An expired session has no session to carry - that is what
+// expired means - and an ended one has just been cleared, so a copy would be a snapshot of
+// something the client no longer has. `player_ulid` is populated on every one, because "which
+// player" is the question a handler asks first in every case.
 struct SessionEvent : Event {
     Session     session;
     std::string player_ulid;
