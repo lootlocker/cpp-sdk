@@ -119,12 +119,27 @@ struct Client::Impl {
 
     // The scheduler driving this client, or null when the adopter drives it (R15).
     //
-    // **A raw pointer, and the client does not own it.** The adopter constructs the scheduler
-    // and names it; the client only remembers who it is, so it can ask that specific one to
-    // stop and can tell a second one that the post is taken. Ownership the other way round
-    // would make the client's constructor the thing that starts a thread, which is exactly
-    // what D5 forbids.
-    IScheduler* scheduler = nullptr;
+    // **A `weak_ptr`, not a raw pointer.** The adopter owns the scheduler and the client only
+    // observes it, which is the same contract as the transport and the state writer - and it
+    // is what makes the dangerous case detectable. A custom scheduler destroyed before its
+    // client would leave a raw pointer dangling, so `Update()` would gate on freed memory and
+    // the destructor would call `Detach()` through it. With a `weak_ptr`, `lock()` returns
+    // null and the client falls back to caller-pumped.
+    //
+    // **The gate is still a pointer comparison**, because `AttachScheduler` needs identity to
+    // refuse a second scheduler. `scheduler.get()` is only compared, never dereferenced, so a
+    // stale value is harmless - and `ReleaseSchedulerGate` clears it.
+    std::weak_ptr<IScheduler> scheduler;
+
+    // Whether a scheduler was ever installed, independent of whether it is still alive.
+    //
+    // **A `weak_ptr` alone cannot answer this**, and the difference matters: `expired()` is
+    // true both for "nothing was ever installed" and for "the installed scheduler has been
+    // destroyed". The first means the client is caller-pumped and must accept any driver; the
+    // second means a tick may still be unwinding and the gate must stay shut until
+    // `ReleaseSchedulerGate` runs. Collapsing the two would let a second scheduler in while the
+    // first one's thread is still inside `Update()` - the exact race the gate exists to stop.
+    bool scheduler_installed = false;
 
     // The thread allowed to call `Update()` while a scheduler is attached.
     //
@@ -160,8 +175,8 @@ struct Client::Impl {
     //
     // **Recursive, because a callback may call `Update()`.** That is legal and documented -
     // `Update()` does a frame's worth of work and a handler is free to pump again - and on one
-    // thread it is harmless. With this mutex it would self-deadlock if it were a plain
-    // `std::mutex`, so it is recursive: the same thread re-enters, another thread waits.
+    // thread it is harmless. With a plain `std::mutex` it would self-deadlock, so it is
+    // recursive: the same thread re-enters, another thread waits.
     std::recursive_mutex update_mutex;
 };
 
@@ -207,8 +222,9 @@ std::weak_ptr<Logger> ResolveLogger(const Config& config, std::shared_ptr<Logger
 
 } // namespace
 
-Client::Client(const Config& config) : m_impl(new Impl())
-{    m_impl->config = config;
+Client::Client(const Config& config) : m_impl(std::make_shared<Impl>())
+{
+    m_impl->config = config;
     m_impl->owner  = this;
     m_impl->config_error = ValidateConfig(config);
     m_impl->instance_identifier = MakeInstanceIdentifier();
@@ -357,7 +373,7 @@ Client::Client(const Config& config) : m_impl(new Impl())
     // client falls back to caller-pumped rather than dereferencing freed memory - the same
     // treatment the transport and state writer get.
     if (std::shared_ptr<IScheduler> scheduler = config.scheduler.lock()) {
-        if (AttachScheduler(*scheduler) && !scheduler->Attach(*this)) {
+        if (AttachScheduler(scheduler) && !scheduler->Attach(*this)) {
             ReleaseSchedulerGate();
         }
     }
@@ -374,21 +390,52 @@ Client::~Client()
     //
     // **The pointer stays installed until `Detach` has joined.** Clearing it first would open a
     // window in which another thread calls `Update()`, skips the affinity gate because
-    // `m_impl->scheduler` is null, and enters the single-threaded executor while the tick
-    // thread is still in flight. `Detach` releases it through `ReleaseSchedulerGate`, which is the
-    // one place that clears it.
-    IScheduler* scheduler = nullptr;
+    // `m_impl->scheduler` is empty, and enters the single-threaded executor while the tick
+    // thread is still in flight. `Detach` releases it through `ReleaseSchedulerGate`, which is
+    // the one place that clears it.
+    //
+    // **`lock()`, so a scheduler the adopter already destroyed is simply absent.** That is the
+    // case a raw pointer could not survive: the destructor would call `Detach()` through freed
+    // memory. With a `weak_ptr` the client falls back to caller-pumped, which is the same
+    // treatment the transport and state writer get.
+    std::shared_ptr<IScheduler> scheduler;
     {
         std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
-        scheduler = m_impl->scheduler;
+        scheduler = m_impl->scheduler.lock();
     }
-    if (scheduler != nullptr) {
+
+    // **The gate is cleared before `Detach`, not by it.** `Detach` calls back into the client
+    // through `ReleaseSchedulerGate`, and this destructor is already tearing `m_impl` down -
+    // so letting the scheduler reach in would be a use-after-free on the client. Clearing it
+    // here means `Detach` finds nothing to release and the callback never happens.
+    ReleaseSchedulerGate();
+
+    if (scheduler) {
         scheduler->Detach();
     }
+
+    // **The tick is drained before `m_impl` is freed, and `Detach` above is what does it.**
+    // `Detach` joins the tick thread, so by the time it returns no tick is running - which is
+    // the cross-thread case, and it is already safe.
+    //
+    // **The same-thread case is safe too, now that `m_impl` is a `shared_ptr`.** A client
+    // destroyed from inside its own callback drops this reference, but `Update()` is holding
+    // one of its own, so the executor and the queue stay alive until the tick returns. The
+    // `Client` object is gone, which is why a callback must not touch it afterwards - but the
+    // SDK's own state is not freed underneath the tick.
 }
 
 bool Client::Update()
 {
+    // **A local reference for the whole tick, so a callback that destroys the client cannot
+    // free the state underneath it.** `m_impl` is a `shared_ptr`; taking a copy here means the
+    // executor, the queue and the driver fields stay alive until this function returns, even if
+    // `~Client` runs from inside a callback. Without it, destroying the client from its own
+    // callback frees the executor while `Update()` is still using it.
+    //
+    // **Everything below uses `impl`, never `m_impl`.** A single stray `m_impl->` after the
+    // callback could run would reintroduce the bug this exists to prevent.
+    const std::shared_ptr<Impl> impl = m_impl;
     // **With a scheduler attached, the client belongs to one thread** (R15).
     //
     // The executor is single-threaded by contract, and a contract that is only documented is
@@ -411,24 +458,24 @@ bool Client::Update()
     // **The check is skipped entirely when no scheduler is attached**, so the default
     // single-threaded contract - a host loop, called from wherever the host likes - is
     // unchanged and pays nothing for a feature it does not use.
-    const bool multithreaded = m_impl->config.allow_multithreaded_update;
+    const bool multithreaded = impl->config.allow_multithreaded_update;
     {
-        std::unique_lock<std::mutex> lock(m_impl->driver_mutex);
-        if (m_impl->scheduler != nullptr && !multithreaded) {
+        std::unique_lock<std::mutex> lock(impl->driver_mutex);
+        if (impl->scheduler_installed && !multithreaded) {
             const std::thread::id self = std::this_thread::get_id();
-            if (!m_impl->driver_thread_known) {
-                m_impl->driver_thread       = self;
-                m_impl->driver_thread_known = true;
-            } else if (m_impl->driver_thread != self) {
-                const bool log_it = !m_impl->refusal_logged;
-                m_impl->refusal_logged = true;
+            if (!impl->driver_thread_known) {
+                impl->driver_thread       = self;
+                impl->driver_thread_known = true;
+            } else if (impl->driver_thread != self) {
+                const bool log_it = !impl->refusal_logged;
+                impl->refusal_logged = true;
                 lock.unlock();
                 if (log_it) {
                     // The injected logger if it is alive, otherwise the default this client
                     // owns - the same resolution the constructor does, for the same reason.
-                    std::shared_ptr<Logger> sink = m_impl->config.logger.lock();
+                    std::shared_ptr<Logger> sink = impl->config.logger.lock();
                     if (!sink) {
-                        sink = m_impl->owned_logger;
+                        sink = impl->owned_logger;
                     }
                     if (sink) {
                         sink->Log(LogLevel::Error,
@@ -450,7 +497,7 @@ bool Client::Update()
     //
     // Recursive, so a callback that pumps again on the same thread re-enters rather than
     // deadlocking; a different thread waits its turn.
-    std::unique_lock<std::recursive_mutex> tick_lock(m_impl->update_mutex, std::defer_lock);
+    std::unique_lock<std::recursive_mutex> tick_lock(impl->update_mutex, std::defer_lock);
     if (multithreaded) {
         tick_lock.lock();
     }
@@ -459,7 +506,7 @@ bool Client::Update()
     // a rejected request's handler ever runs. `Submit` on an invalid client rejects with
     // `InvalidConfig` and queues the handler; skipping `Update()` here would leave those
     // handlers stranded for ever, which is the opposite of what "inert" should mean.
-    const bool busy = m_impl->executor->Update();
+    const bool busy = impl->executor->Update();
 
     // **Events are delivered after the executor, in the same frame** (D5, T11c). A request
     // that expired a session publishes from inside `Update()`, and the handler that hears
@@ -469,7 +516,7 @@ bool Client::Update()
     // **After, not before**, so an event published by this frame's completions is delivered
     // in this frame. Delivering first would add a frame of latency to every event for no
     // reason.
-    m_impl->events.Dispatch();
+    impl->events.Dispatch();
 
     // **`Dispatch()` can make the client busy, so the answer is re-read rather than assumed.**
     // A handler is free to submit a request - that is the ordinary way to react to
@@ -481,7 +528,7 @@ bool Client::Update()
     // **`QueuedCount()`, not a second `Update()`.** A second `Update()` would tick the
     // transport and the rate limiter twice in one frame, which is a real behaviour change for
     // a question that only needs the queue's length.
-    return busy || m_impl->executor->QueuedCount() > 0;
+    return busy || impl->executor->QueuedCount() > 0;
 }
 
 EventSystem& Client::Events()
@@ -489,35 +536,73 @@ EventSystem& Client::Events()
     return m_impl->events;
 }
 
-bool Client::AttachScheduler(IScheduler& scheduler)
+bool Client::AttachScheduler(const std::shared_ptr<IScheduler>& scheduler)
 {
     std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
 
-    if (m_impl->scheduler == &scheduler) {
-        // Attaching the same scheduler twice is a no-op, not a failure. a scheduler that
+    // **Compared by identity, never dereferenced.** `lock()` is the only use of the weak
+    // pointer here, so a stale value cannot be followed.
+    if (m_impl->scheduler.lock() == scheduler) {
+        // Attaching the same scheduler twice is a no-op, not a failure. A scheduler that
         // re-attaches after a `Detach` is doing something reasonable, and refusing it would
         // make "attach" mean something different the second time.
         return true;
     }
-    if (m_impl->scheduler != nullptr) {
-        // Already driven. This is the R15 gate, and it is here because only the client knows
-        // whether something else already ticks it - a scheduler cannot.
+    if (m_impl->scheduler_installed) {
+        // Already driven, or still winding down from a driver that has been destroyed. This is
+        // the R15 gate, and it is here because only the client knows whether something else
+        // already ticks it - a scheduler cannot.
         return false;
     }
 
-    m_impl->scheduler            = &scheduler;
+    m_impl->scheduler            = scheduler;
+    m_impl->scheduler_installed  = true;
     m_impl->driver_thread_known  = false;
     m_impl->refusal_logged       = false;
     return true;
+}
+
+bool Client::AcceptsScheduler(const IScheduler& scheduler) const
+{
+    std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
+
+    // **Compared by identity, never dereferenced.** `lock()` is only compared, so a scheduler
+    // the adopter has already destroyed reads as "nothing installed" rather than as a stale
+    // pointer to follow.
+    const std::shared_ptr<IScheduler> installed = m_impl->scheduler.lock();
+    return !m_impl->scheduler_installed || installed.get() == &scheduler;
 }
 
 void Client::ReleaseSchedulerGate()
 {
     std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
 
-    m_impl->scheduler            = nullptr;
+    m_impl->scheduler.reset();
+    m_impl->scheduler_installed  = false;
     m_impl->driver_thread_known  = false;
     m_impl->refusal_logged       = false;
+}
+
+void Client::ReleaseSchedulerGate(std::weak_ptr<Impl> impl)
+{
+    // **`lock()`, so a client that is already gone is a no-op.** The deferred release runs
+    // after the tick returns, and the client may have been destroyed from inside that tick -
+    // in which case the state is gone and there is nothing to release.
+    const std::shared_ptr<Impl> state = impl.lock();
+    if (!state) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(state->driver_mutex);
+    state->scheduler.reset();
+    state->scheduler_installed = false;
+    state->driver_thread_known = false;
+    state->refusal_logged      = false;
+}
+
+std::weak_ptr<Client::Impl> Client::GetImpl(Client& client)
+{
+    return client.m_impl;
 }
 
 const Config& Client::GetConfig() const

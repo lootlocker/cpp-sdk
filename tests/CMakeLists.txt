@@ -266,6 +266,10 @@ if(LOOTLOCKER_TEST_DLL_DEP)
 endif()
 target_link_libraries(test_scheduler PRIVATE LootLocker::core lootlocker_compile_options)
 target_link_libraries(test_scheduler PRIVATE Threads::Threads)
+# `src/core` is on the include path because the serialisation test has to queue a request for
+# the transport to be polled at all, and the executor is internal (D18) - the same reason
+# `test_executor` reaches in.
+target_include_directories(test_scheduler PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 if(TARGET LootLocker::auth)
     target_link_libraries(test_scheduler PRIVATE LootLocker::auth)
     target_compile_definitions(test_scheduler PRIVATE LOOTLOCKER_TEST_HAVE_AUTH)

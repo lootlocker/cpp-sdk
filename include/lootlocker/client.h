@@ -89,65 +89,6 @@ public:
     // Handlers fire from `Update()` (D5), never from inside a request.
     EventSystem& Events();
 
-    // Registers a scheduler as this client's driver, returning false when one is already
-    // attached (R15).
-    //
-    // **The client decides, not the scheduler.** Only the client knows whether something else
-    // already ticks it, so this is the gate: a scheduler that is refused starts no thread at
-    // all. Attaching the same scheduler twice is a no-op that returns true.
-    //
-    // **Not for adopters.** It is public because `Scheduler` implementations have to reach it
-    // and `src/` is not on an adopter's include path (D18), the same reason
-    // `SetSessionRecoveryHook` is. An adopter names a scheduler in the constructor.
-    bool AttachScheduler(Scheduler& scheduler);
-
-    // Releases a scheduler, if it is the one attached. Called by the scheduler's own
-    // `Detach`, and by the client's destructor.
-    //
-    // **Not for adopters**, for the same reason as `AttachScheduler`.
-    void DetachScheduler(Scheduler& scheduler);
-
-    // Clears the driver gate without naming a scheduler.
-    //
-    // **For the one case where the scheduler object is already gone.** A scheduler that
-    // detaches itself from inside a callback cannot join its own thread, so it defers the
-    // release to the tick thread - and by the time that thread exits, the scheduler may have
-    // been destroyed. Naming it would be a dangling pointer, so the release is by identity
-    // alone: the gate is cleared, and the next `AttachScheduler` can take it.
-    //
-    // **Not for adopters**, for the same reason as `AttachScheduler`.
-    void ReleaseSchedulerGate();
-
-||||||| parent of c3e5360 (Move the scheduler seam into Config)
-    // Registers a scheduler as this client's driver, returning false when one is already
-    // attached (R15).
-    //
-    // **The client decides, not the scheduler.** Only the client knows whether something else
-    // already ticks it, so this is the gate: a scheduler that is refused starts no thread at
-    // all. Attaching the same scheduler twice is a no-op that returns true.
-    //
-    // **Not for adopters.** It is public because `Scheduler` implementations have to reach it
-    // and `src/` is not on an adopter's include path (D18), the same reason
-    // `SetSessionRecoveryHook` is. An adopter names a scheduler in the constructor.
-    bool AttachScheduler(Scheduler& scheduler);
-
-    // Releases a scheduler, if it is the one attached. Called by the scheduler's own
-    // `Detach`, and by the client's destructor.
-    //
-    // **Not for adopters**, for the same reason as `AttachScheduler`.
-    void DetachScheduler(Scheduler& scheduler);
-
-    // Clears the driver gate without naming a scheduler.
-    //
-    // **For the one case where the scheduler object is already gone.** A scheduler that
-    // detaches itself from inside a callback cannot join its own thread, so it defers the
-    // release to the tick thread - and by the time that thread exits, the scheduler may have
-    // been destroyed. Naming it would be a dangling pointer, so the release is by identity
-    // alone: the gate is cleared, and the next `AttachScheduler` can take it.
-    //
-    // **Not for adopters**, for the same reason as `AttachScheduler`.
-    void ReleaseSchedulerGate();
-
     // The config the client was built with, after validation.
     const Config& GetConfig() const;
 
@@ -373,7 +314,39 @@ public:
     // declared here.
     void SetSessionRecoveryHook(
         std::function<bool(const std::string&, std::function<void(bool)>)> hook);
+
+    // Clears the driver gate.
+    //
+    // **Public, because every `IScheduler` implementation has to call it.** A custom scheduler
+    // that stops its own ticker must tell the client it is no longer driven, or the client
+    // keeps refusing caller-pumped `Update()` calls and its destructor keeps a stale pointer.
+    // Friendship cannot express that: `friend class IScheduler` covers only the base's own
+    // members, not a derived implementation, so a private method would be reachable by
+    // `BuiltInScheduler` and by nobody else.
+    //
+    // **Not for adopters.** It is the scheduler's half of the handshake; an adopter names a
+    // scheduler in `Config` and never calls this.
+    void ReleaseSchedulerGate();
+
 private:
+    struct Impl;
+
+    // Clears the gate through the shared state rather than through a `Client`.
+    //
+    // **For the deferred release, which runs after the client may already be destroyed.** A
+    // scheduler that detaches itself from inside a callback cannot join its own thread, so it
+    // releases the gate once the tick returns - and by then the `Client` object may be gone.
+    // Holding a `weak_ptr` to the state instead of a `Client*` is what makes that safe: if the
+    // client is gone, the state is gone with it and there is nothing to release.
+    //
+    // **Private, because `Impl` is.** `BuiltInScheduler` is a friend, which is the only caller.
+    static void ReleaseSchedulerGate(std::weak_ptr<Impl> impl);
+
+    // The shared state, for a scheduler that has to hold it weakly.
+    //
+    // **Private, because `Impl` is.** `BuiltInScheduler` is a friend, which is the only caller.
+    static std::weak_ptr<Impl> GetImpl(Client& client);
+
     // The liveness token a `Player` holds weakly. Private, because an adopter has no reason
     // to see it and `IsValid()` is the question they actually want to ask.
     std::weak_ptr<bool> GetLivenessToken() const;
@@ -385,18 +358,24 @@ private:
     // already ticks it, so this is the gate: a scheduler that is refused starts no thread at
     // all. Attaching the same scheduler twice is a no-op that returns true.
     //
-    // **Private, because the adopter names a scheduler in `Config`.** The handshake is between
-    // The client and the scheduler, and neither is the adopter's business.
-    bool AttachScheduler(IScheduler& scheduler);
-
-    // Clears the driver gate.
+    // **Takes the `shared_ptr`, not a reference.** The client holds the scheduler weakly, so it
+    // needs an owning pointer - and recovering one with `shared_from_this()` would make
+    // "the scheduler must be `shared_ptr`-owned" a runtime requirement that fails as
+    // `bad_weak_ptr` (which terminates, since exceptions are off) rather than at the call site.
+    // Passing it in makes the requirement visible in the signature.
     //
-    // **Takes no scheduler, deliberately.** The only callers are the constructor's rollback
-    // (which just registered this scheduler) and the scheduler's own `Detach` (which only runs
-    // when it was the attached one), so neither needs to prove identity - and an API that
-    // required the original reference would be unusable for a caller that wanted to replace a
-    // driver, because it would not have one.
-    void ReleaseSchedulerGate();
+    // **Private, because the adopter names a scheduler in `Config`.** The handshake is between
+    // the client and the scheduler, and neither is the adopter's business.
+    bool AttachScheduler(const std::shared_ptr<IScheduler>& scheduler);
+
+    // Whether this client already accepts `scheduler` as its driver, without registering it.
+    //
+    // **The half of the handshake that needs no ownership.** `IScheduler::Attach` is handed a
+    // `Client&` and has no `shared_ptr` to itself, so it can ask this but cannot register -
+    // registration happens in the client's constructor, where the `shared_ptr` is in hand.
+    // True when `scheduler` is the installed driver, or when nothing is installed and this
+    // scheduler is free to take the gate.
+    bool AcceptsScheduler(const IScheduler& scheduler) const;
 
     // The correct form: the function is declared in `core` above, so the friend
     // declaration names it qualified rather than declaring a new one in this scope.
@@ -421,8 +400,18 @@ private:
     // putting the handshake back on the public surface.
     friend struct SchedulerTestAccess;
 
-    struct Impl;
-    std::unique_ptr<Impl> m_impl;
+    // **`shared_ptr`, so a tick can keep the state alive past the client's destruction.**
+    //
+    // A callback may destroy the client it was invoked from - the natural thing for a
+    // one-shot program to do from its last callback. With a `unique_ptr` that frees the
+    // executor while `Update()` is still unwinding it, which is a use-after-free. A
+    // `shared_ptr` lets `Update()` hold a reference for the duration of the tick, so the
+    // state outlives the `Client` object and the tick finishes against valid memory.
+    //
+    // **The `Client` object itself is still destroyed**, so a callback that touches `client.`
+    // after destroying it is still wrong - but the SDK's own state is safe, which is the
+    // failure that mattered.
+    std::shared_ptr<Impl> m_impl;
 };
 
 } // namespace lootlocker

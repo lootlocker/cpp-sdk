@@ -34,6 +34,12 @@ class Client;
 // **One scheduler per client** (R15). A client refuses a second one, because two loops
 // ticking one queue is a data race with a friendly name: the executor is single-threaded by
 // contract, and here the contract is enforced rather than documented.
+//
+// **A scheduler must be owned by a `shared_ptr`.** The client holds it weakly - the same
+// contract as the transport and the state writer - so that a scheduler the adopter destroys
+// before its client is simply absent rather than a dangling pointer. The client takes that
+// weak reference from the `shared_ptr` it is handed, so ownership is a requirement of the
+// call rather than something recovered at runtime.
 class IScheduler {
 public:
     virtual ~IScheduler() = default;
@@ -121,8 +127,13 @@ public:
     // Stops the thread and joins it. Idempotent.
     void Detach() override;
 
-    // Whether the thread is running. For a test, and for an adopter who wants to assert their
-    // own shutdown ordering.
+    // Whether the tick thread is alive. For a test, and for an adopter who wants to assert
+    // their own shutdown ordering.
+    //
+    // **`false` means no thread is running**, which is the question a caller asks before
+    // reattaching or touching the client. It is not "is a client attached": a self-detach
+    // clears the client while the thread is still unwinding its last `Update()`, and reporting
+    // that as stopped would invite a caller to reattach into a live thread.
     bool IsRunning() const;
 
     std::chrono::milliseconds Interval() const;

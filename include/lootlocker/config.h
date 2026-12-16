@@ -127,6 +127,15 @@ struct Config {
     // **One scheduler drives one client.** Two clients naming the same scheduler is refused
     // by the second one, which stays caller-pumped - the same two-loops-one-queue mistake as
     // two schedulers on one client (R15), seen from the other side.
+    //
+    // **The scheduler must be owned by a `shared_ptr`**, because the client holds it weakly:
+    //
+    //     auto scheduler = std::make_shared<lootlocker::BuiltInScheduler>();
+    //     config.scheduler = scheduler;
+    //     lootlocker::Client ll(config);
+    //
+    // A stack `BuiltInScheduler` cannot be named here - there is no `shared_ptr` to observe -
+    // and the client would silently fall back to caller-pumped.
     std::weak_ptr<IScheduler> scheduler;
 
     // Whether `Update()` may be called from more than one thread.

@@ -32,6 +32,12 @@
 
 #include "test_harness.h"
 
+// **The executor, reached directly.** The serialisation test needs work in flight for the
+// transport to be polled at all, and the only way to queue a request without an auth module is
+// the same seam `core::Send<Definition>()` uses. `src/` is on this target's include path, so
+// this is the internal header rather than a public one.
+#include "executor.h"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -65,11 +71,11 @@
 // linkage and not match either.
 namespace lootlocker {
 struct SchedulerTestAccess {
-    static bool Attach(Client& client, IScheduler& scheduler)
+    static bool Attach(Client& client, const std::shared_ptr<IScheduler>& scheduler)
     {
         return client.AttachScheduler(scheduler);
     }
-    static void Detach(Client& client, IScheduler&)
+    static void Detach(Client& client, const std::shared_ptr<IScheduler>&)
     {
         client.ReleaseSchedulerGate();
     }
@@ -223,6 +229,52 @@ private:
     std::map<TransferId, Transfer>   m_transfers;
     std::vector<TransferId>          m_order;
     std::size_t                      m_poll_count = 0;
+};
+
+// **A transport that records concurrent entry into `Poll`.**
+//
+// The mutex serialises `Update()`, so the executor is never entered twice at once - and the
+// only way to observe that from outside is to count how many `Poll` calls are in flight at the
+// same moment. A survival check would pass with no lock at all, because the race is rare and
+// usually silent; this fails the instant two threads overlap.
+class ConcurrencyProbe : public IHttpTransport {
+public:
+    TransferId Start(const Request&) override
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return ++m_next_id;
+    }
+
+    bool Poll(TransferId, Response&) override
+    {
+        // **The overlap counter, and it is deliberately outside the lock.** Taking the lock
+        // first would serialise the very thing being measured.
+        const int now  = ++m_in_flight;
+        int       seen = m_max_in_flight.load();
+        while (now > seen && !m_max_in_flight.compare_exchange_weak(seen, now)) {
+        }
+
+        // A little work inside the window, so an overlap is not missed by being too fast.
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ++m_poll_count;
+        --m_in_flight;
+
+        // Nothing ever completes, so every tick polls and returns "not ready" - which keeps
+        // the executor busy and the window open.
+        return false;    }
+
+    void Cancel(TransferId) override {}
+
+    // The most `Poll` calls that were ever in flight at once. `1` means the tick was
+    // serialised; anything higher means two threads were inside the executor together.
+    int MaxConcurrentPolls() const { return m_max_in_flight.load(); }
+
+private:
+    std::mutex       m_mutex;
+    std::atomic<int> m_in_flight{0};
+    std::atomic<int> m_max_in_flight{0};
+    std::uint64_t    m_next_id    = 0;
+    std::size_t      m_poll_count = 0;
 };
 
 // The number of threads this process has, or false where the platform offers no way to ask.
@@ -537,7 +589,7 @@ void TestCustomSchedulerIsRegisteredByTheClient()
     // `Detach()` on whatever it registered, and a scheduler destroyed first would leave the
     // client holding a dangling pointer.
     std::shared_ptr<NaiveScheduler> scheduler = std::make_shared<NaiveScheduler>();
-    BuiltInScheduler second;
+    std::shared_ptr<BuiltInScheduler> second = std::make_shared<BuiltInScheduler>();
 
     Config config       = MakeConfig();
     config.transport    = transport;
@@ -550,7 +602,7 @@ void TestCustomSchedulerIsRegisteredByTheClient()
     // **The client knows it is driven**, so a second scheduler is refused even though the
     // first never registered itself.
     CHECK(!lootlocker::SchedulerTestAccess::Attach(client, second));
-    CHECK(!second.IsRunning());
+    CHECK(!second->IsRunning());
 
     // And the host's own loop is refused, which is the gate that would otherwise be skipped.
     CHECK(!client.Update());
@@ -600,7 +652,7 @@ void TestSchedulerDrivingOneClientRefusesAnother()
 
         // **The gate is free**, so a different scheduler could take it. That is the proof the
         // registration was rolled back rather than left installed.
-        BuiltInScheduler replacement;
+        std::shared_ptr<BuiltInScheduler> replacement = std::make_shared<BuiltInScheduler>();
         CHECK(lootlocker::SchedulerTestAccess::Attach(second, replacement));
         lootlocker::SchedulerTestAccess::Detach(second, replacement);
     }
@@ -615,12 +667,12 @@ void TestTwoSchedulersAreRefused()
 {
     Driven driven;
 
-    BuiltInScheduler second;
-    second.Attach(*driven.client);
+    std::shared_ptr<BuiltInScheduler> second = std::make_shared<BuiltInScheduler>();
+    second->Attach(*driven.client);
 
     // **The observable is that the refused scheduler is not running.** A flag would agree with
     // itself; a thread that never started is a fact about the process.
-    CHECK(!second.IsRunning());
+    CHECK(!second->IsRunning());
     CHECK(driven.scheduler->IsRunning());
 
     // The first one is still the driver: a request completes through it.
@@ -656,7 +708,7 @@ void TestTwoSchedulersAreRefused()
 
     // Re-attaching the scheduler that is already installed is a no-op that succeeds, so a
     // scheduler used twice does not look like an error.
-    CHECK(lootlocker::SchedulerTestAccess::Attach(*driven.client, *driven.scheduler));
+    CHECK(lootlocker::SchedulerTestAccess::Attach(*driven.client, driven.scheduler));
 }
 
 // The host's own loop is refused too, with a scheduler attached (R15).
@@ -774,19 +826,16 @@ void TestMultithreadedUpdateIsAccepted()
 // **The serialisation is real, not just a permission check.**
 //
 // The test above proves the flag stops the refusal. This one proves the mutex behind it: two
-// threads call `Update()` concurrently, many times, and the executor must never be entered
-// twice at once. The executor holds no lock of its own, so a missing mutex here is a data race
-// on its queue - which this test would trip over, usually as a crash or a corrupted count
-// rather than a clean failure.
+// threads call `Update()` concurrently and the executor must never be entered twice at once.
 //
-// **The observable is the transport's own counters.** Every `Update()` that reaches the
-// executor polls the transport, so a serialised tick produces a consistent poll count; a
-// racing one corrupts the transport's bookkeeping or crashes. The assertion is that the run
-// finishes and the counts are sane, which is what a race would prevent.
+// **The observable is a counter the executor itself increments.** A transport that records
+// how many `Poll` calls are in flight at the same moment is the only way to see concurrent
+// entry - a survival check would pass even with no lock at all, because the race is rare and
+// usually silent. `ConcurrencyProbe` fails the test the moment two threads are inside at once.
 void TestConcurrentUpdateIsSerialised()
 {
-    std::shared_ptr<ThreadSafeTransport> transport = std::make_shared<ThreadSafeTransport>();
-    std::shared_ptr<NullStateWriter>     writer    = std::make_shared<NullStateWriter>();
+    std::shared_ptr<ConcurrencyProbe> transport = std::make_shared<ConcurrencyProbe>();
+    std::shared_ptr<NullStateWriter>  writer    = std::make_shared<NullStateWriter>();
 
     Config config                     = MakeConfig();
     config.transport                  = transport;
@@ -799,7 +848,26 @@ void TestConcurrentUpdateIsSerialised()
     std::atomic<bool> stop{false};
     std::atomic<int>  ticks{0};
 
+    // **A request is kept in flight for the whole window.** `Poll` is only reached when a
+    // transfer is outstanding, so an idle client would never enter the transport and the probe
+    // would record nothing - a test that passes for the wrong reason. The request never
+    // completes, so every tick polls it and the window stays open.
+    lootlocker::core::PendingRequest request;
+    request.method = "GET";
+    request.url    = "https://example.test/serialised";
+    lootlocker::core::GetExecutor(client).Submit(std::move(request), [](const lootlocker::core::Completion&) {});
+
+    // **Both threads start together**, so the window in which they overlap is real rather than
+    // whatever the scheduler happened to give them.
+    std::mutex              start_mutex;
+    std::condition_variable start;
+    bool                    go = false;
+
     auto pump = [&]() {
+        {
+            std::unique_lock<std::mutex> lock(start_mutex);
+            start.wait(lock, [&]() { return go; });
+        }
         while (!stop.load()) {
             client.Update();
             ticks.fetch_add(1);
@@ -809,18 +877,25 @@ void TestConcurrentUpdateIsSerialised()
     std::thread a(pump);
     std::thread b(pump);
 
-    // Let both threads hammer the tick for a bounded window. The point is not the count but
-    // that the process survives it: a missing mutex corrupts the executor's queue, which shows
-    // up as a crash or a hang rather than a wrong number.
+    {
+        std::lock_guard<std::mutex> lock(start_mutex);
+        go = true;
+    }
+    start.notify_all();
+
+    // Let both threads hammer the tick for a bounded window.
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
     stop.store(true);
     a.join();
     b.join();
 
+    // **The executor was never entered twice at once.** This is the assertion the mutex is
+    // for; without it the probe records an overlap and the test fails.
+    CHECK_EQ_INT(transport->MaxConcurrentPolls(), 1);
+
     // **Both threads really ran.** A serialised tick that somehow let only one thread through
-    // would still pass the survival check, so the count is asserted too. It is a large number
-    // because the loop is tight - the point is that it is not zero and not one.
+    // would still pass the overlap check, so the count is asserted too.
     CHECK(ticks.load() > 1);
 }
 
@@ -923,6 +998,89 @@ void TestDestroyingTheClientStopsTheScheduler()
 #endif
 }
 
+// **A scheduler destroyed from inside a callback does not free the gate, even though the
+// scheduler object is gone.**
+//
+// This is the case a `weak_ptr` alone cannot express. `expired()` is true both for "nothing was
+// ever installed" and for "the installed scheduler has been destroyed", and the two mean
+// opposite things: the first is a caller-pumped client that must accept any driver, the second
+// is a client whose tick thread is still inside `Update()` and must refuse one. Collapsing them
+// lets a second scheduler start a thread into the single-threaded executor while the first one
+// is still unwinding it.
+//
+// **The observable is the refusal itself**, asked from inside the callback after the scheduler
+// has been destroyed - the only moment the two states are distinguishable.
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
+void TestDestroyedSchedulerStillHoldsTheGate()
+{
+    std::shared_ptr<ThreadSafeTransport> transport = std::make_shared<ThreadSafeTransport>();
+    std::shared_ptr<NullStateWriter>     writer    = std::make_shared<NullStateWriter>();
+
+    std::shared_ptr<BuiltInScheduler> scheduler = std::make_shared<BuiltInScheduler>();
+
+    Config config       = MakeConfig();
+    config.transport    = transport;
+    config.state_writer = writer;
+    config.scheduler    = scheduler;
+    Client client(config);
+
+    CHECK(scheduler->IsRunning());
+
+    std::mutex              mutex;
+    std::condition_variable done;
+    bool                    called = false;
+
+    bool gate_held_after_destruction = false;
+
+    lootlocker::auth::StartGuestSession(client, [&](Result<Session>) {
+        // **The scheduler object is destroyed here**, so the client's `weak_ptr` to it expires
+        // while this thread is still inside `Update()`.
+        scheduler.reset();
+
+        std::shared_ptr<BuiltInScheduler> probe = std::make_shared<BuiltInScheduler>();
+        gate_held_after_destruction = !lootlocker::SchedulerTestAccess::Attach(client, probe);
+
+        std::lock_guard<std::mutex> lock(mutex);
+        called = true;
+        done.notify_all();
+    });
+
+    CHECK(transport->WaitForStarts(1));
+    transport->Complete(transport->First(), 200, kSessionBody);
+
+    bool finished = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        finished = done.wait_for(lock, kTimeout, [&]() { return called; });
+    }
+    CHECK(finished);
+
+    // **Refused, because the tick that owned the gate has not finished yet.** An `expired()`
+    // check would have said "free" here and let the probe start a second thread.
+    CHECK(gate_held_after_destruction);
+
+    // **And the gate is released once the tick has finished**, so the client is not gated for
+    // ever by a scheduler that no longer exists.
+    bool released = false;
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    std::shared_ptr<BuiltInScheduler> replacement = std::make_shared<BuiltInScheduler>();
+    for (;;) {
+        if (lootlocker::SchedulerTestAccess::Attach(client, replacement)) {
+            released = true;
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    CHECK(released);
+    if (released) {
+        lootlocker::SchedulerTestAccess::Detach(client, replacement);
+    }
+}
+#endif // LOOTLOCKER_TEST_HAVE_AUTH
+
 // **A scheduler destroyed from inside a callback does not release the gate until the tick has
 // finished.**
 //
@@ -965,16 +1123,25 @@ void TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick()
     // happened immediately would make this `true`, which is the failure this test exists to catch.
     bool gate_held_during_callback = false;
 
-    // **The scheduler is destroyed from the callback**, which runs on the tick thread. This is
-    // the natural thing for a one-shot program to do from its last callback, and it is the
-    // path `Detach` cannot join.
-    lootlocker::auth::StartGuestSession(client, [&](Result<Session>) {
-        scheduler.reset();
+    // **`IsRunning()` is asked from inside the callback, after the self-detach.** That is the
+    // one moment where "is a thread alive" and "is a client attached" disagree: `Detach` has
+    // already cleared the client, but this thread is still inside `Update()` and will be until
+    // the callback returns. Reporting attachment would say "stopped" here, which is the lie
+    // that makes a caller reattach into a live tick.
+    bool running_during_callback = false;
 
-        // Asked after the destruction, so it is the state `Detach` left behind. A different
+    lootlocker::auth::StartGuestSession(client, [&](Result<Session>) {
+        // **`Detach` rather than destroying the object**, so the scheduler is still readable
+        // afterwards. Destroying it would free the very state the question is about, and the
+        // destructor calls `Detach` anyway - this is the same path, one step earlier.
+        scheduler->Detach();
+
+        // Asked after the detach, so it is the state `Detach` left behind. A different
         // scheduler must not be able to take the gate yet.
-        BuiltInScheduler probe;
+        std::shared_ptr<BuiltInScheduler> probe = std::make_shared<BuiltInScheduler>();
         gate_held_during_callback = !lootlocker::SchedulerTestAccess::Attach(client, probe);
+
+        running_during_callback = scheduler->IsRunning();
 
         std::lock_guard<std::mutex> lock(mutex);
         called = true;
@@ -995,12 +1162,17 @@ void TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick()
     // deferred rather than immediate.
     CHECK(gate_held_during_callback);
 
+    // **And the scheduler still reported itself running at that moment.** `Detach` had already
+    // cleared its client, so an `IsRunning()` that answered "is a client attached" would say
+    // `false` here while this very thread was still inside `Update()`.
+    CHECK(running_during_callback);
+
     // **And it is released once the tick has finished**, which is the other half: a release
     // that never ran would leave the client gated for ever. Polled to a bound, because the
     // release happens after `Update()` returns and the callback signalled from inside it.
     bool released = false;
     const auto deadline = std::chrono::steady_clock::now() + kTimeout;
-    BuiltInScheduler replacement;
+    std::shared_ptr<BuiltInScheduler> replacement = std::make_shared<BuiltInScheduler>();
     for (;;) {
         if (lootlocker::SchedulerTestAccess::Attach(client, replacement)) {
             released = true;
@@ -1036,6 +1208,7 @@ int main()
     TestDestroyingTheSchedulerReturnsTheClientToTheCaller();
     TestDestroyingTheClientStopsTheScheduler();
 #if defined(LOOTLOCKER_TEST_HAVE_AUTH)
+    TestDestroyedSchedulerStillHoldsTheGate();
     TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick();
 #endif
     return testing::Report();
