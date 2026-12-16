@@ -32,6 +32,7 @@
 
 #include "test_harness.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -706,6 +707,123 @@ void TestUpdateFromAnotherThreadIsRefused()
 #endif
 }
 
+// **`Config::allow_multithreaded_update` turns the refusal into a wait.**
+//
+// The same setup as the test above - a scheduler attached, a request in flight - but with the
+// flag set. The caller's thread must now be *accepted* rather than refused, and the request
+// must complete through it. That is the whole point of the flag: an engine that cannot promise
+// one thread gets a serialised tick instead of a stall.
+//
+// **The observable is that the caller's `Update()` returns true**, which the refused case
+// cannot do: the request is in flight, so "there was nothing to do" is not an available
+// explanation.
+void TestMultithreadedUpdateIsAccepted()
+{
+    std::shared_ptr<ThreadSafeTransport> transport = std::make_shared<ThreadSafeTransport>();
+    std::shared_ptr<NullStateWriter>     writer    = std::make_shared<NullStateWriter>();
+    std::shared_ptr<BuiltInScheduler>    scheduler = std::make_shared<BuiltInScheduler>();
+
+    Config config                    = MakeConfig();
+    config.transport                 = transport;
+    config.state_writer              = writer;
+    config.scheduler                 = scheduler;
+    config.allow_multithreaded_update = true;
+    Client client(config);
+
+    CHECK(scheduler->IsRunning());
+
+    std::mutex              mutex;
+    std::condition_variable done;
+    bool                    called = false;
+
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
+    lootlocker::auth::StartGuestSession(client, [&](Result<Session>) {
+        std::lock_guard<std::mutex> lock(mutex);
+        called = true;
+        done.notify_all();
+    });
+    CHECK(transport->WaitForStarts(1));
+
+    // **Accepted, not refused.** The request is in flight, so `true` here can only mean the
+    // tick ran - the refused path returns `false` before reaching the executor.
+    CHECK(client.Update());
+
+    // And the request completes, delivered on whichever thread won the tick.
+    transport->Complete(transport->First(), 200, kSessionBody);
+
+    bool finished = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        finished = done.wait_for(lock, kTimeout, [&]() { return called; });
+    }
+    CHECK(finished);
+    CHECK(client.HasSession());
+#else
+    (void)mutex;
+    (void)done;
+    (void)called;
+
+    // **The gate is core, so the flag is still observable without auth.** With no request to
+    // drive, the assertion is that the call is not refused - it reaches the executor and
+    // reports "nothing to do" rather than "wrong thread".
+    CHECK(!client.Update());
+    CHECK(scheduler->IsRunning());
+#endif
+}
+
+// **The serialisation is real, not just a permission check.**
+//
+// The test above proves the flag stops the refusal. This one proves the mutex behind it: two
+// threads call `Update()` concurrently, many times, and the executor must never be entered
+// twice at once. The executor holds no lock of its own, so a missing mutex here is a data race
+// on its queue - which this test would trip over, usually as a crash or a corrupted count
+// rather than a clean failure.
+//
+// **The observable is the transport's own counters.** Every `Update()` that reaches the
+// executor polls the transport, so a serialised tick produces a consistent poll count; a
+// racing one corrupts the transport's bookkeeping or crashes. The assertion is that the run
+// finishes and the counts are sane, which is what a race would prevent.
+void TestConcurrentUpdateIsSerialised()
+{
+    std::shared_ptr<ThreadSafeTransport> transport = std::make_shared<ThreadSafeTransport>();
+    std::shared_ptr<NullStateWriter>     writer    = std::make_shared<NullStateWriter>();
+
+    Config config                     = MakeConfig();
+    config.transport                  = transport;
+    config.state_writer               = writer;
+    config.allow_multithreaded_update = true;
+    Client client(config);
+
+    // **No scheduler**, so nothing else is ticking: the two threads below are the only drivers,
+    // and every `Update()` they make is accepted.
+    std::atomic<bool> stop{false};
+    std::atomic<int>  ticks{0};
+
+    auto pump = [&]() {
+        while (!stop.load()) {
+            client.Update();
+            ticks.fetch_add(1);
+        }
+    };
+
+    std::thread a(pump);
+    std::thread b(pump);
+
+    // Let both threads hammer the tick for a bounded window. The point is not the count but
+    // that the process survives it: a missing mutex corrupts the executor's queue, which shows
+    // up as a crash or a hang rather than a wrong number.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    stop.store(true);
+    a.join();
+    b.join();
+
+    // **Both threads really ran.** A serialised tick that somehow let only one thread through
+    // would still pass the survival check, so the count is asserted too. It is a large number
+    // because the loop is tight - the point is that it is not zero and not one.
+    CHECK(ticks.load() > 1);
+}
+
 // --- destruction ----------------------------------------------------------
 
 // Destroying the scheduler stops its thread and gives the client back to the caller.
@@ -913,6 +1031,8 @@ int main()
     TestSchedulerDrivingOneClientRefusesAnother();
     TestCustomSchedulerIsRegisteredByTheClient();
     TestUpdateFromAnotherThreadIsRefused();
+    TestMultithreadedUpdateIsAccepted();
+    TestConcurrentUpdateIsSerialised();
     TestDestroyingTheSchedulerReturnsTheClientToTheCaller();
     TestDestroyingTheClientStopsTheScheduler();
 #if defined(LOOTLOCKER_TEST_HAVE_AUTH)

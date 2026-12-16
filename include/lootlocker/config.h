@@ -129,6 +129,28 @@ struct Config {
     // two schedulers on one client (R15), seen from the other side.
     std::weak_ptr<IScheduler> scheduler;
 
+    // Whether `Update()` may be called from more than one thread.
+    //
+    // **False by default, and that is the safe answer.** The executor is single-threaded by
+    // contract: it holds no lock, and its queue, its rate limiter and its in-flight table are
+    // all plain members. Two threads in `Update()` at once is a data race, so the client names
+    // the first thread that ticks it and refuses any other.
+    //
+    // **Set this when the adopter's scheduler cannot promise one thread** - an engine that
+    // ticks from a job system, a thread pool, or a frame scheduler that may resume on a
+    // different worker. With it set, `Update()` serialises on a mutex instead of refusing, so
+    // any thread may take a turn and the executor is never entered twice.
+    //
+    // **What it costs:** a lock per `Update()`, and callbacks that fire on whichever thread
+    // won the lock rather than on a thread the adopter chose. A game that reads or writes its
+    // own state from a callback has to handle that, which is why this is opt-in rather than
+    // the default. It is also why the refusal exists: a scheduler that silently raced would
+    // corrupt the queue, and one that is refused says so in the log.
+    //
+    // **It does not make the SDK thread-safe in general.** `Submit`, `SetSession` and the rest
+    // are still the caller's thread's business; this only serialises the tick.
+    bool allow_multithreaded_update = false;
+
     // The least-verbose level the SDK emits (D26).
     //
     // `NoLogging` silences the SDK without replacing the logger, which is what a shipped

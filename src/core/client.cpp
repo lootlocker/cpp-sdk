@@ -149,6 +149,20 @@ struct Client::Impl {
     // `Update()` runs adopter callbacks and holding a client lock across arbitrary code is how
     // a lock order gets invented by accident.
     std::mutex driver_mutex;
+
+    // Serialises `Update()` when `Config::allow_multithreaded_update` is set.
+    //
+    // **A separate mutex from `driver_mutex`, and held across the whole tick.** The executor
+    // holds no lock of its own - it is single-threaded by contract - so the only way to let
+    // several threads take turns is to make the tick itself exclusive. Reusing `driver_mutex`
+    // would deadlock: `Update()` reads the driver fields under it, and a callback that
+    // re-enters `Update()` would then be waiting on a lock it already holds.
+    //
+    // **Recursive, because a callback may call `Update()`.** That is legal and documented -
+    // `Update()` does a frame's worth of work and a handler is free to pump again - and on one
+    // thread it is harmless. With this mutex it would self-deadlock if it were a plain
+    // `std::mutex`, so it is recursive: the same thread re-enters, another thread waits.
+    std::recursive_mutex update_mutex;
 };
 
 namespace {
@@ -383,13 +397,12 @@ bool Client::Update()
     // with a friendly name, so here the contract is enforced: the first tick after an attach
     // names the thread, and any other thread is refused.
     //
-    // **This is what makes a multi-threaded scheduler safe to refuse rather than to support.**
-    // An engine wrapper that ticks from a job system or a thread pool would hand the tick to a
-    // different thread each time, and every one after the first is refused. That is the
-    // intended outcome: the alternative is serialising ticks so any thread may take a turn,
-    // which would fire the adopter's callbacks on whichever thread won the lock. A refusal the
-    // adopter can see and log is a better thing to hand a game than a callback on an arbitrary
-    // worker thread. `IScheduler::Attach` states the same contract from the scheduler's side.
+    // **`Config::allow_multithreaded_update` turns the refusal into a wait.** An engine that
+    // ticks from a job system or a pool cannot promise one thread, so refusing it makes the
+    // SDK unusable there. With the flag set, the tick serialises on `update_mutex` instead:
+    // any thread may take a turn, and the executor is still never entered twice. The cost is a
+    // lock per tick and callbacks that fire on whichever thread won - which is why it is
+    // opt-in, and why the default is the refusal.
     //
     // Refused means "does no work and returns false", not "blocks". Returning false is what
     // stops a `while (Update())` loop at its first iteration instead of letting it spin
@@ -398,9 +411,10 @@ bool Client::Update()
     // **The check is skipped entirely when no scheduler is attached**, so the default
     // single-threaded contract - a host loop, called from wherever the host likes - is
     // unchanged and pays nothing for a feature it does not use.
+    const bool multithreaded = m_impl->config.allow_multithreaded_update;
     {
         std::unique_lock<std::mutex> lock(m_impl->driver_mutex);
-        if (m_impl->scheduler != nullptr) {
+        if (m_impl->scheduler != nullptr && !multithreaded) {
             const std::thread::id self = std::this_thread::get_id();
             if (!m_impl->driver_thread_known) {
                 m_impl->driver_thread       = self;
@@ -420,12 +434,25 @@ bool Client::Update()
                         sink->Log(LogLevel::Error,
                                   "Client::Update() called from a second thread while a "
                                   "scheduler is attached; the call was refused. Detach the "
-                                  "scheduler before driving the client from your own loop.");
+                                  "scheduler before driving the client from your own loop, or "
+                                  "set Config::allow_multithreaded_update to serialise the "
+                                  "tick instead.");
                     }
                 }
                 return false;
             }
         }
+    }
+
+    // **The tick is exclusive when the adopter asked for it.** Held across the executor and
+    // the event dispatch, because both touch state the executor owns - a handler that ran
+    // outside the lock could submit into a queue another thread is draining.
+    //
+    // Recursive, so a callback that pumps again on the same thread re-enters rather than
+    // deadlocking; a different thread waits its turn.
+    std::unique_lock<std::recursive_mutex> tick_lock(m_impl->update_mutex, std::defer_lock);
+    if (multithreaded) {
+        tick_lock.lock();
     }
 
     // The executor is driven even when the config is invalid, because that is the only way
