@@ -16,9 +16,9 @@
 // `player_id` case is exactly where that bites, because a `uint64` above `INT64_MAX` does
 // not survive a round trip through a `double` or a signed integer.
 //
-// **Implementations must not throw** (D7). A failed write is reported by returning false
-// from the getter or by silently doing nothing from the setter; the SDK treats persistence
-// as best-effort and never fails a request because a save failed.
+// **Implementations must not throw** (D7). A failed read is reported by returning false from
+// the getter, and a failed write by returning false from the setter; the SDK treats
+// persistence as best-effort and never fails a request because a save failed.
 
 #include <cstdint>
 #include <memory>

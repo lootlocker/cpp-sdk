@@ -4,7 +4,7 @@
 //
 // It is not a singleton, it starts no thread, and it exposes no player-scoped feature
 // methods: those live on `Player` (D29). What stays here is what is game-scoped - the pump,
-// the seams, the event system, and the per-player state store. Constructing one starts
+// The seams, the event system, and the per-player state store. Constructing one starts
 // nothing; requests move only when someone calls `Update()`.
 
 #include <lootlocker/config.h>
@@ -23,6 +23,7 @@ namespace lootlocker {
 
 class Client;
 class IStateWriter;
+class IScheduler;
 
 namespace core {
 class Executor;
@@ -48,7 +49,13 @@ public:
     // A client with an invalid config is inert: `Update()` returns false, every request is
     // rejected with `InvalidConfig`, and nothing is sent. That is deliberate - a game that
     // ships a bad config gets a clear error in its log rather than a crash at startup.
+    //
+    // **The driver is named in the config, not here** (D5). `Config::scheduler` is the seam,
+    // the same shape as `transport` and `state_writer`: an interface the adopter can override,
+    // with an internal implementation available to name. Empty means caller-pumped, which is
+    // the default and the only value that starts no thread.
     explicit Client(const Config& config);
+
     ~Client();
 
     Client(const Client&)            = delete;   // one owner, no copies
@@ -58,6 +65,22 @@ public:
     //
     // Does a frame's worth of work, not one item: it polls, retries, promotes and delivers
     // in one call. Callbacks fire here, on the calling thread (D5).
+    //
+    // **With a scheduler attached, only the scheduler's thread may call this** (R15). The
+    // first tick after an attach names that thread; a call from any other thread is refused,
+    // does no work, and returns false - which stops a `while (Update())` loop rather than
+    // letting two loops race over one queue. The refusal is logged once, because a host loop
+    // that ignores it would otherwise fill the log at frame rate.
+    //
+    // The check is skipped entirely when no scheduler is attached, so the default
+    // single-threaded contract is unchanged and costs nothing.
+    //
+    // **A callback must not destroy the `Client` it was invoked from.** A callback runs on the
+    // tick thread, inside this call, so destroying the client there frees the executor while it
+    // is still unwinding - and the destructor would be joining the very thread it is running
+    // on. Destroy the client after the loop that drives it, or after the scheduler has stopped.
+    // This is a constraint rather than a check, because there is no way to detect it that does
+    // not itself touch freed memory.
     bool Update();
 
     // The central event system (D22, T11c).
@@ -138,10 +161,9 @@ public:
     //
     // **The identifier travels with the session, not through a shared slot** (T9h). A guest
     // start knows which identifier it sent, so it passes it here and the record is joined to
-    // the right account. An earlier version staged the identifier under one client-wide key
-    // and consumed whatever was there when a response arrived, so two overlapping guest
-    // starts could cross their identifiers - attaching the wrong one to a player, which is
-    // the exact failure D8 exists to prevent.
+    // the right account. A shared slot would let two overlapping guest starts cross their
+    // identifiers - attaching the wrong one to a player, which is the exact failure D8 exists
+    // to prevent.
     //
     // **An empty `guest_identifier` means "not a guest"**, which is what white label and
     // Steam pass. It does not clear an identifier the record already has.
@@ -299,7 +321,72 @@ public:
     // declared here.
     void SetSessionRecoveryHook(
         std::function<bool(const std::string&, std::function<void(bool)>)> hook);
+
+    // Takes the driver gate, so this client is driven by `scheduler` and refuses any other.
+    //
+    // **Public, because every `IScheduler` implementation has to call it.** `Attach` is handed
+    // a `Client&` and must be able to register before it starts a thread; a private method
+    // would be reachable by `BuiltInScheduler` and by nobody else, because friendship is not
+    // inherited. Without this, a third-party scheduler cannot implement `Attach` at all.
+    //
+    // **Returns false when the client is already driven**, by this scheduler or another, or
+    // when a previous driver is still shutting down. A scheduler that gets `false` must start
+    // no thread and return `false` from its own `Attach`.
+    //
+    // **Takes the `shared_ptr`, not a reference.** The client holds the scheduler weakly, so it
+    // needs an owning pointer - and recovering one with `shared_from_this()` would make
+    // "the scheduler must be `shared_ptr`-owned" a runtime requirement that fails as
+    // `bad_weak_ptr` (which terminates, since exceptions are off) rather than at the call site.
+    // Passing it in makes the requirement visible in the signature.
+    //
+    // **Not for adopters.** It is the scheduler's half of the handshake; an adopter names a
+    // scheduler in `Config` and never calls this.
+    bool RegisterDriver(const std::shared_ptr<IScheduler>& scheduler);
+
+    // Whether `scheduler` is the driver this client registered.
+    //
+    // **Public so an `IScheduler` implementation can answer its own `Attach`.** It is handed a
+    // `Client&` and has no `shared_ptr` to itself, so it cannot register - but it must be able
+    // to tell whether the client's constructor registered it, and refuse if it did not.
+    //
+    // **Not for adopters**, for the same reason as `RegisterDriver`.
+    bool IsRegisteredDriver(const IScheduler& scheduler) const;
+
+    // Gives the driver gate back, so the client is caller-pumped again.
+    //
+    // **Public for the same reason as `RegisterDriver`.** A scheduler that stops its own
+    // ticker must tell the client it is no longer driven, or the client keeps refusing
+    // caller-pumped `Update()` calls.
+    //
+    // **Call it only after the tick has finished.** Clearing the gate while a tick is in
+    // flight lets another thread into the single-threaded executor. A scheduler that cannot
+    // join its own thread - the self-detach case - must therefore release from the tick loop
+    // after `Update()` returns, not from `Detach`.
+    //
+    // **Not for adopters**, for the same reason as `RegisterDriver`.
+    void ReleaseDriver();
+
 private:
+    struct Impl;
+    struct DriverGate;
+
+    // Releases the driver gate through the gate object rather than through a `Client`.
+    //
+    // **For the deferred release, which runs after the client may already be destroyed.** A
+    // scheduler that detaches itself from inside a callback cannot join its own thread, so it
+    // releases the gate once the tick returns - and by then the `Client` object may be gone.
+    // The gate has its own lifetime, so the release is a no-op rather than a use-after-free.
+    //
+    // **Private, because `DriverGate` is.** `BuiltInScheduler` is a friend, which is the only
+    // caller.
+    static void ReleaseDriver(std::weak_ptr<DriverGate> gate);
+
+    // The gate, for a scheduler that has to hold it weakly.
+    //
+    // **Private, because `DriverGate` is.** `BuiltInScheduler` is a friend, which is the only
+    // caller.
+    static std::weak_ptr<DriverGate> GetGate(Client& client);
+
     // The liveness token a `Player` holds weakly. Private, because an adopter has no reason
     // to see it and `IsValid()` is the question they actually want to ask.
     std::weak_ptr<bool> GetLivenessToken() const;
@@ -311,8 +398,25 @@ private:
     // A `Player` is constructed by the client and needs its liveness token.
     friend class Player;
 
-    struct Impl;
+    // **`BuiltInScheduler` is the only caller of the two private statics above**, which take a
+    // `weak_ptr<Impl>` because the deferred release can run after the client is gone. A
+    // third-party scheduler does not need them: it releases through the public `ReleaseDriver`
+    // from its own tick loop, where the `Client` is still alive.
+    friend class BuiltInScheduler;
+
+    // **The tests assert on the gate directly**, because a second scheduler's refusal is
+    // observable only through it - `IsRunning()` says whether a thread started, not whether
+    // the client accepted the driver. A test-only friend keeps that assertion possible without
+    // putting the handshake back on the public surface.
+    friend struct SchedulerTestAccess;
+
+    // **`unique_ptr`, because destroying the client from inside its own callback is
+    // forbidden.** A callback runs on the tick thread, inside `Update()`, so destroying the
+    // client there would free the executor while it is still unwinding - and no amount of
+    // shared ownership fixes that, because the `Client` object itself is what the callback
+    // would be destroying. The constraint is documented on `Update()` and costs the documented
+    // use case nothing: a program that drives the client from a loop destroys it after the
+    // loop, and one that uses a scheduler destroys it after the scheduler has stopped.
     std::unique_ptr<Impl> m_impl;
 };
-
 } // namespace lootlocker

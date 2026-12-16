@@ -248,6 +248,39 @@ if(TARGET LootLocker::auth)
     add_test(NAME events COMMAND test_events)
 endif()
 
+# The built-in scheduler (T11b).
+#
+# **Outside the auth guard, deliberately.** The scheduler lives in `core`, so a core-only
+# configuration is exactly where a thread, teardown or driver-gate regression would go
+# unnoticed - and that is the configuration the module-boundary CI validates. The suite links
+# `auth` only when it exists, and the one test that drives the auth flow end to end is
+# compiled out when it does not.
+#
+# **Threads, because the test starts and counts them.** Counting the process's threads is how
+# "constructing a client without a scheduler starts no thread" is asserted as a fact rather
+# than as agreement with a flag, and that needs the platform's thread library on toolchains
+# where `std::thread` is not free (glibc before 2.34).
+add_executable(test_scheduler test_scheduler.cpp)
+if(LOOTLOCKER_TEST_DLL_DEP)
+    add_dependencies(test_scheduler ${LOOTLOCKER_TEST_DLL_DEP})
+endif()
+target_link_libraries(test_scheduler PRIVATE LootLocker::core lootlocker_compile_options)
+target_link_libraries(test_scheduler PRIVATE Threads::Threads)
+# `src/core` is on the include path because the serialisation test has to queue a request for
+# the transport to be polled at all, and the executor is internal (D18) - the same reason
+# `test_executor` reaches in.
+target_include_directories(test_scheduler PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+if(TARGET LootLocker::auth)
+    target_link_libraries(test_scheduler PRIVATE LootLocker::auth)
+    target_compile_definitions(test_scheduler PRIVATE LOOTLOCKER_TEST_HAVE_AUTH)
+endif()
+add_test(NAME scheduler COMMAND test_scheduler)
+
+# A scheduler test that hangs must fail the job rather than block CI: this suite waits on a
+# condition variable for a thread to do something, which is exactly the shape that hangs when
+# the thread is broken.
+set_tests_properties(scheduler PROPERTIES TIMEOUT 120)
+
 # Broadcasts (T17). Links the broadcasts module, so it exercises the real module target -
 # including the facade, which is the part of this task that was previously a link error.
 #

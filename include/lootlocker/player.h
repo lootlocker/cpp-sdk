@@ -10,8 +10,9 @@
 // (`src/<module>/<module>_facade.cpp`), so an auth-only adopter does not link every feature
 // library. A module that is not linked is a **link error**, not a runtime null.
 //
-// **The client must outlive every `Player` it produced.** `Client` is movable, so a handle
-// taken before a move dangles. Stated rather than engineered around: the alternative is a
+// **The client must outlive every `Player` it produced.** `Client` is neither copyable nor
+// movable, so a handle cannot be invalidated by a move - but it can outlive the client itself,
+// and then it dangles. Stated rather than engineered around: the alternative is a
 // `shared_ptr` to the client's state, which would make `Client` shared-owned and break D20's
 // "one owner, no copies".
 //
@@ -51,9 +52,9 @@ public:
 
     // Whether the client this handle was made from is still alive.
     //
-    // **A handle can outlive its client**, because `Client` is movable and the handle holds a
-    // pointer. Every method that touches the client checks this first and fails cleanly rather
-    // than dereferencing a dead object - see `IsValid()` on the methods below.
+    // **A handle can outlive its client**, because the handle holds a pointer. Every method
+    // that touches the client checks this first and fails cleanly rather than dereferencing a
+    // dead object - see `IsValid()` on the methods below.
     //
     // This is the honest answer to "can we tell if the client is gone": not without shared
     // ownership, which D20 rules out. What we can do is make the check explicit and cheap, so

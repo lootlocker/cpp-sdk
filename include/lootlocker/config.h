@@ -19,6 +19,7 @@ namespace lootlocker {
 
 class IStateWriter;
 class IHttpTransport;
+class IScheduler;
 class TimezoneProvider;
 
 // The execution queue's policy (D25). Ported from the Unreal SDK's behaviour, not its
@@ -61,7 +62,7 @@ struct RateLimitConfig {
 //
 // A plain aggregate, so a game fills it directly.
 //
-// **The four injection seams are `weak_ptr`, not raw pointers.** The adopter owns their
+// **The five injection seams are `weak_ptr`, not raw pointers.** The adopter owns their
 // logger, state writer, transport and timezone provider; the SDK only observes them. A
 // `weak_ptr` says exactly that, and it makes the dangerous case detectable: if the
 // adopter's object dies while the client is still alive, `lock()` returns null and the
@@ -109,6 +110,57 @@ struct Config {
     // clients in one process are legal (D20), but they need two writers.
     std::weak_ptr<IStateWriter>    state_writer;      // default is FileStateWriter
     std::weak_ptr<IHttpTransport> transport;         // default is the libcurl one
+
+    // The driver, when the adopter has no loop of their own (D5).
+    //
+    // **Empty means caller-pumped, and that is the default.** This is the one seam whose
+    // default is *absence* rather than an implementation: an implicit thread inside a game
+    // library is the support incident D5 exists to prevent, so the SDK never constructs a
+    // scheduler on the adopter's behalf. `BuiltInScheduler` is available to name, not applied
+    // by default.
+    //
+    // **A `weak_ptr` for the same reason as the other four.** The adopter owns the scheduler;
+    // the SDK only observes it. If the adopter's scheduler dies while the client is alive,
+    // `lock()` returns null and the client falls back to being caller-pumped rather than
+    // dereferencing freed memory.
+    //
+    // **One scheduler drives one client.** Two clients naming the same scheduler is refused
+    // by the second one, which stays caller-pumped - the same two-loops-one-queue mistake as
+    // two schedulers on one client (R15), seen from the other side.
+    //
+    // **The scheduler must be owned by a `shared_ptr`**, because the client holds it weakly:
+    //
+    //     auto scheduler = std::make_shared<lootlocker::BuiltInScheduler>();
+    //     config.scheduler = scheduler;
+    //     lootlocker::Client ll(config);
+    //
+    // A stack `BuiltInScheduler` cannot be named here: `weak_ptr` has no assignment from a
+    // non-`shared_ptr`, so it is a compile error rather than a silent fallback to
+    // caller-pumped. That is the intended shape - the client observes the scheduler, it does
+    // not own it - but it does mean the scheduler must be `shared_ptr`-owned.
+    std::weak_ptr<IScheduler> scheduler;
+
+    // Whether `Update()` may be called from more than one thread.
+    //
+    // **False by default, and that is the safe answer.** The executor is single-threaded by
+    // contract: it holds no lock, and its queue, its rate limiter and its in-flight table are
+    // all plain members. Two threads in `Update()` at once is a data race, so the client names
+    // the first thread that ticks it and refuses any other.
+    //
+    // **Set this when the adopter's scheduler cannot promise one thread** - an engine that
+    // ticks from a job system, a thread pool, or a frame scheduler that may resume on a
+    // different worker. With it set, `Update()` serialises on a mutex instead of refusing, so
+    // any thread may take a turn and the executor is never entered twice.
+    //
+    // **What it costs:** a lock per `Update()`, and callbacks that fire on whichever thread
+    // won the lock rather than on a thread the adopter chose. A game that reads or writes its
+    // own state from a callback has to handle that, which is why this is opt-in rather than
+    // the default. It is also why the refusal exists: a scheduler that silently raced would
+    // corrupt the queue, and one that is refused says so in the log.
+    //
+    // **It does not make the SDK thread-safe in general.** `Submit`, `SetSession` and the rest
+    // are still the caller's thread's business; this only serialises the tick.
+    bool allow_multithreaded_update = false;
 
     // The least-verbose level the SDK emits (D26).
     //

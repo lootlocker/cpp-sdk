@@ -152,6 +152,7 @@ add_library(lootlocker_core STATIC
     src/core/executor.cpp
     src/core/events.cpp
     src/core/client.cpp
+    src/core/scheduler.cpp
 )
 
 # The curl transport is only compiled when curl was found AND the option is on. Both
@@ -233,6 +234,18 @@ target_include_directories(lootlocker_core
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann-json/single_include
 )
 target_link_libraries(lootlocker_core PRIVATE lootlocker_compile_options)
+
+# **Threads, and only for the scheduler.** `BuiltInScheduler` is the one thing in the SDK that
+# creates a thread, so this is the one place the platform's thread library is needed. On
+# Windows it is folded into the CRT, but on glibc before 2.34 `std::thread` needs `-pthread`
+# explicitly, and without this the scheduler is a link error on exactly the toolchains nobody
+# builds locally.
+#
+# PRIVATE, because it is an implementation detail of one translation unit: an adopter that
+# never constructs a scheduler should not have to think about thread linkage, and a public
+# dependency would push it onto every consumer.
+find_package(Threads REQUIRED)
+target_link_libraries(lootlocker_core PRIVATE Threads::Threads)
 target_compile_definitions(lootlocker_core PRIVATE LOOTLOCKER_BUILDING_LIBRARY)
 
 # Each feature module is declared only when it is wanted. See LOOTLOCKER_MODULE_ONLY.
