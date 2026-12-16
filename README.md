@@ -54,7 +54,7 @@ nothing is in flight and nothing is queued:
 ```cpp
 lootlocker::Config cfg;
 cfg.domain_key   = "1g9glch3";
-cfg.game_key     = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
+cfg.game_api_key = "prod_1c52468fc6e8420c955e3b6c303ea8cc";
 cfg.game_version = "1.2.1";
 
 lootlocker::Client ll(cfg);

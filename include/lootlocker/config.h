@@ -62,7 +62,7 @@ struct RateLimitConfig {
 //
 // A plain aggregate, so a game fills it directly.
 //
-// **The four injection seams are `weak_ptr`, not raw pointers.** The adopter owns their
+// **The five injection seams are `weak_ptr`, not raw pointers.** The adopter owns their
 // logger, state writer, transport and timezone provider; the SDK only observes them. A
 // `weak_ptr` says exactly that, and it makes the dangerous case detectable: if the
 // adopter's object dies while the client is still alive, `lock()` returns null and the
@@ -134,8 +134,10 @@ struct Config {
     //     config.scheduler = scheduler;
     //     lootlocker::Client ll(config);
     //
-    // A stack `BuiltInScheduler` cannot be named here - there is no `shared_ptr` to observe -
-    // and the client would silently fall back to caller-pumped.
+    // A stack `BuiltInScheduler` cannot be named here: `weak_ptr` has no assignment from a
+    // non-`shared_ptr`, so it is a compile error rather than a silent fallback to
+    // caller-pumped. That is the intended shape - the client observes the scheduler, it does
+    // not own it - but it does mean the scheduler must be `shared_ptr`-owned.
     std::weak_ptr<IScheduler> scheduler;
 
     // Whether `Update()` may be called from more than one thread.

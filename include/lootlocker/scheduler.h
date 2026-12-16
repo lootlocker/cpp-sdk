@@ -50,20 +50,16 @@ public:
     // **Called from the constructing thread**, so an implementation that starts a thread here
     // must not assume the client is already being ticked when this returns.
     //
-    // **The client decides whether it accepts a driver**, not the scheduler: only the client
-    // knows whether something else already ticks it. Registration is part of construction, so
-    // an implementation does not have to ask - but one that starts a ticker without being
-    // attached is still gated by `Client::Update()`'s thread check.
+    // **Returns whether this scheduler is now driving `client`.** `false` means it refused and
+    // started no thread, and the client stays caller-pumped.
     //
-    // **Returns whether this scheduler is now driving `client`.** The return value is what
-    // makes attachment transactional, and it exists because a scheduler can refuse for a
-    // reason the client cannot see: one scheduler drives one client, so a scheduler already
-    // attached to client A must refuse client B. Without an answer, B would keep a
-    // registration for a scheduler that is not driving it - so B would reject its own
-    // caller-pumped `Update()` calls, and destroying B would call `Detach()` and stop A's
-    // scheduler. Returning `false` lets the client undo the registration it just made.
-    //
-    // An implementation that starts no thread and simply records the client returns `true`.
+    // **An implementation computes this from its own state, and from
+    // `Client::RegisterDriver()`.** It does not need anything private: one scheduler drives one
+    // client, so a scheduler already attached to client A refuses client B by looking at its
+    // own `client` field, and a scheduler that is free calls `client.RegisterDriver(*this)` -
+    // which is public for exactly this reason - to take the client's gate before starting a
+    // thread. A scheduler that skips `RegisterDriver` and starts a ticker anyway is not
+    // registered, so the client will refuse its ticks and accept the host's.
     //
     // **`Attach` must tick from one consistent thread.** This is a contract on the
     // implementation, not a suggestion: the client's executor is single-threaded, and the
@@ -73,10 +69,11 @@ public:
     // appear to stall, and the log will say why.
     //
     // That is deliberate rather than an oversight. Unity's `MonoBehaviour.Update` and Unreal's
-    // `FTSTicker` both tick from one thread, so the contract costs an engine wrapper nothing;
-    // and the alternative - serialising ticks with a mutex so any thread may take a turn -
-    // would make an adopter's callbacks fire on whichever thread won, which is a worse thing
-    // to hand a game than a refusal it can see.
+    // `FTSTicker` both tick from one thread, so the contract costs an engine wrapper nothing.
+    // An adopter whose tick source genuinely cannot promise one thread - a job system, a
+    // thread pool - sets `Config::allow_multithreaded_update`, which turns the refusal into a
+    // serialised wait instead. The trade is stated there: callbacks then fire on whichever
+    // thread won, which is why it is opt-in and the default is the refusal.
     virtual bool Attach(Client& client) = 0;
 
     // Called by the client once, at destruction, and by the scheduler's own destructor.
@@ -85,6 +82,18 @@ public:
     // call when nothing is attached. The client calls it before it destroys anything a tick
     // touches, which is what makes "destroy the client while a tick is in progress" a wait
     // rather than a use-after-free.
+    //
+    // **The one exception, and it is unavoidable: a call from the tick thread itself cannot
+    // join.** That happens when the scheduler is destroyed from inside a completion callback,
+    // which runs on the tick thread. Joining your own thread is `std::terminate`, so an
+    // implementation must let the thread go instead - set the stop flag, detach the handle, and
+    // return. The thread then exits on its own, and it must hold a reference to whatever it
+    // reads so it cannot outlive it.
+    //
+    // **`Detach` returning does not always mean the thread has stopped.** In the self-detach
+    // case it returns while the thread is still unwinding its last `Update()`. That is why
+    // `IsRunning()` exists and why it reports the thread rather than the attachment: a caller
+    // that needs to know the thread is gone must ask, not assume.
     virtual void Detach() = 0;
 };
 

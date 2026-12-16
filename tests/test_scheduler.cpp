@@ -73,11 +73,11 @@ namespace lootlocker {
 struct SchedulerTestAccess {
     static bool Attach(Client& client, const std::shared_ptr<IScheduler>& scheduler)
     {
-        return client.AttachScheduler(scheduler);
+        return client.RegisterDriver(scheduler);
     }
-    static void Detach(Client& client, const std::shared_ptr<IScheduler>&)
+    static void Detach(Client& client)
     {
-        client.ReleaseSchedulerGate();
+        client.ReleaseDriver();
     }
 };
 } // namespace lootlocker
@@ -556,7 +556,7 @@ void TestSchedulerStartsExactlyOneThread()
 // **A custom scheduler that never registers itself is still gated.**
 //
 // `IScheduler` is a public interface an engine wrapper implements, and nothing in the contract
-// forces an implementation to call `Client::AttachScheduler` - so an implementation that just
+// forces an implementation to call `Client::RegisterDriver` - so an implementation that just
 // starts its own ticker would leave the client believing it is caller-pumped. The client
 // therefore registers the scheduler in its own constructor, before `Attach` is called, which
 // is what makes the thread-ownership gate apply to every scheduler rather than only to the
@@ -571,7 +571,10 @@ struct NaiveScheduler : IScheduler {
 
     bool Attach(Client& c) override
     {
-        // Deliberately does not call `Client::AttachScheduler`. This is the implementation the contract permits: it starts ticking because it was told to, not because it asked.
+        // **Deliberately does not call `Client::RegisterDriver`.** The client's constructor
+        // already did, so this implementation is the one the contract permits: it starts
+        // ticking because it was told to, not because it asked. An implementation that skipped
+        // registration entirely would be refused by `Update()`'s thread gate instead.
         client   = &c;
         attached = true;
         return true;
@@ -654,7 +657,7 @@ void TestSchedulerDrivingOneClientRefusesAnother()
         // registration was rolled back rather than left installed.
         std::shared_ptr<BuiltInScheduler> replacement = std::make_shared<BuiltInScheduler>();
         CHECK(lootlocker::SchedulerTestAccess::Attach(second, replacement));
-        lootlocker::SchedulerTestAccess::Detach(second, replacement);
+        lootlocker::SchedulerTestAccess::Detach(second);
     }
 
     // **The first client's scheduler is still running.** Destroying the second client must not
@@ -1076,7 +1079,7 @@ void TestDestroyedSchedulerStillHoldsTheGate()
     }
     CHECK(released);
     if (released) {
-        lootlocker::SchedulerTestAccess::Detach(client, replacement);
+        lootlocker::SchedulerTestAccess::Detach(client);
     }
 }
 #endif // LOOTLOCKER_TEST_HAVE_AUTH
@@ -1185,8 +1188,69 @@ void TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick()
     }
     CHECK(released);
     if (released) {
-        lootlocker::SchedulerTestAccess::Detach(client, replacement);
+        lootlocker::SchedulerTestAccess::Detach(client);
     }
+}
+#endif // LOOTLOCKER_TEST_HAVE_AUTH
+
+// **A scheduler cannot start a thread into a tick that is still unwinding.**
+//
+// This is the reattach-during-shutdown race. The tick loop clears `thread_live` and returns,
+// but `Detach` has not joined yet - so a scheduler that only checked `thread_live` would see
+// "not running", start a new thread, and assign it over a still-joinable `std::thread`, which
+// terminates. Worse, it would clear the stop flag the old thread is still reading.
+//
+// **The observable is the refusal**, asked from inside the callback after a self-detach: the
+// gate must stay shut until the tick that owned it has returned.
+#if defined(LOOTLOCKER_TEST_HAVE_AUTH)
+void TestReattachDuringShutdownIsRefused()
+{
+    std::shared_ptr<ThreadSafeTransport> transport = std::make_shared<ThreadSafeTransport>();
+    std::shared_ptr<NullStateWriter>     writer    = std::make_shared<NullStateWriter>();
+
+    std::shared_ptr<BuiltInScheduler> scheduler = std::make_shared<BuiltInScheduler>();
+
+    Config config       = MakeConfig();
+    config.transport    = transport;
+    config.state_writer = writer;
+    config.scheduler    = scheduler;
+    Client client(config);
+
+    CHECK(scheduler->IsRunning());
+
+    std::mutex              mutex;
+    std::condition_variable done;
+    bool                    called = false;
+
+    bool refused_during_shutdown = false;
+
+    lootlocker::auth::StartGuestSession(client, [&](Result<Session>) {
+        // **Self-detach, so the tick is still unwinding when this returns.** The scheduler's
+        // own `Attach` must refuse a reattach here, because its thread handle is still live.
+        scheduler->Detach();
+
+        // A fresh scheduler object, so this is not the idempotent same-scheduler case.
+        std::shared_ptr<BuiltInScheduler> replacement = std::make_shared<BuiltInScheduler>();
+        refused_during_shutdown = !replacement->Attach(client);
+
+        std::lock_guard<std::mutex> lock(mutex);
+        called = true;
+        done.notify_all();
+    });
+
+    CHECK(transport->WaitForStarts(1));
+    transport->Complete(transport->First(), 200, kSessionBody);
+
+    bool finished = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        finished = done.wait_for(lock, kTimeout, [&]() { return called; });
+    }
+    CHECK(finished);
+
+    // **Refused, because the old tick had not finished.** A check on `thread_live` alone would
+    // have said "free" and started a second thread over a live handle.
+    CHECK(refused_during_shutdown);
 }
 #endif // LOOTLOCKER_TEST_HAVE_AUTH
 
@@ -1210,6 +1274,7 @@ int main()
 #if defined(LOOTLOCKER_TEST_HAVE_AUTH)
     TestDestroyedSchedulerStillHoldsTheGate();
     TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick();
+    TestReattachDuringShutdownIsRefused();
 #endif
     return testing::Report();
 }

@@ -44,14 +44,21 @@ struct BuiltInScheduler::Impl {
     // while the first was still winding down, and both would share one stop flag.
     bool thread_live = false;
 
+    // Whether a `Detach` is in progress, so a second one does not try to join the same handle.
+    //
+    // **Set under the lock, cleared after the join.** `joinable()` is only a snapshot: two
+    // concurrent `Detach` calls would both see `true`, one would consume the `std::thread`, and
+    // the other would call `join()` on a non-joinable thread - which terminates. This flag is
+    // what makes the documented idempotence actually thread-safe.
+    bool detaching = false;
+
     // Set by `Detach` when it had to let the thread go instead of joining it, because it was
     // called from the tick thread itself.
     //
     // **The client's driver gate is released by the thread, not by `Detach`, in that case.**
     // `Detach` runs from inside a completion callback, so the tick thread is still inside
     // `Client::Update()` when it returns. Releasing the gate there would let another thread
-    // into the single-threaded executor while the tick thread is still unwinding it - and
-    // would let the client be destroyed, freeing the executor underneath that tick. So the
+    // into the single-threaded executor while the tick thread is still unwinding it. So the
     // release is deferred to the one place that knows the tick has finished: the loop, after
     // `Update()` returns.
     bool release_client_on_exit = false;
@@ -62,7 +69,7 @@ struct BuiltInScheduler::Impl {
     // **A `weak_ptr` to the client's state, not a `Client*`.** The deferred release runs after
     // the tick returns, and the client may have been destroyed from inside that tick - so a raw
     // pointer would be dangling. A `weak_ptr` makes "the client is gone" a no-op instead.
-    std::weak_ptr<Client::Impl> detached_client;
+    std::weak_ptr<Client::DriverGate> detached_client;
 
     explicit Impl(std::chrono::milliseconds interval_in) : interval(interval_in) {}
 };
@@ -97,28 +104,27 @@ bool BuiltInScheduler::Attach(Client& client)
         return true;
     }
 
-    if (m_impl->client != nullptr || m_impl->thread_live) {
+    if (m_impl->client != nullptr || m_impl->thread_live || m_impl->detaching) {
         // **Driving another client, or still winding down from one.** Refused rather than
         // silently re-pointed, because one scheduler on two clients is the same
         // two-loops-one-queue mistake as two schedulers on one client (R15), seen from the
-        // other side. `false` is what lets the client undo the registration it just made -
-        // without it, the refused client would believe it is driven and would stop this
-        // scheduler when it is destroyed.
+        // other side. `false` is what lets the client stay caller-pumped rather than believing
+        // it is driven.
         return false;
     }
 
-    // **The client decides, and it decides before any thread exists.** The constructor has
-    // already registered this scheduler, so this call is a no-op for the accepted one - but it
-    // is what refuses a scheduler attached outside the constructor, which is the other way to
-    // become a second driver. Asking first is also what makes "a refused scheduler starts no
+    // **The client decides, and it decides before any thread exists.** The client's constructor
+    // has already registered this scheduler through `RegisterDriver`, so this asks whether that
+    // happened - and refuses if it did not. Asking is what makes "a refused scheduler starts no
     // thread" true rather than approximately true: a thread started and then abandoned would
     // already have ticked.
     //
-    // **The identity form, not the registering one.** `Attach` is handed a `Client&` and has no
-    // `shared_ptr` to itself, so it can only ask whether this client already accepts it - which
-    // is the question here. Registering needs ownership, and that happens in the client's
-    // constructor, where the `shared_ptr` is in hand.
-    if (!client.AcceptsScheduler(*this)) {
+    // **This is the public half of the handshake**, which is what makes `IScheduler`
+    // implementable by a third party. `Attach` is handed a `Client&` and has no `shared_ptr` to
+    // itself, so it cannot register on its own behalf - the client's constructor holds the
+    // `shared_ptr` and registers there. `IsRegisteredDriver` is public so an implementation can
+    // ask the question without friendship.
+    if (!client.IsRegisteredDriver(*this)) {
         return false;
     }
 
@@ -184,17 +190,26 @@ void BuiltInScheduler::RunTickLoop(std::shared_ptr<Impl> impl)
         // destroyed by now - `Detach` is called from its destructor in the common case - so
         // naming it here would be a dangling pointer. The client outlives the scheduler in
         // every ordering the contract allows.
-        std::weak_ptr<Client::Impl> release;
+        std::weak_ptr<Client::DriverGate> release;
         {
             std::lock_guard<std::mutex> lock(impl->mutex);
             if (impl->release_client_on_exit) {
                 impl->release_client_on_exit = false;
                 release                      = impl->detached_client;
-                impl->detached_client        = std::weak_ptr<Client::Impl>();
+                impl->detached_client        = std::weak_ptr<Client::DriverGate>();
             }
         }
         if (!release.expired()) {
-            Client::ReleaseSchedulerGate(release);
+            Client::ReleaseDriver(release);
+        }
+
+        // **`detaching` is cleared here, not by `Detach`, in the self-detach case.** `Detach`
+        // returned while this thread was still inside `Update()`, so it could not clear the
+        // flag without letting a new scheduler start a thread into this tick. This is the first
+        // moment it is safe, and it is the same moment the gate is released.
+        {
+            std::lock_guard<std::mutex> lock(impl->mutex);
+            impl->detaching = false;
         }
     }
 }
@@ -203,9 +218,19 @@ void BuiltInScheduler::Detach()
 {
     Client* client = nullptr;
     bool    self_detach = false;
-    bool    joinable = false;
+    std::thread owned;
     {
         std::lock_guard<std::mutex> lock(m_impl->mutex);
+
+        // **A second `Detach` returns immediately.** `joinable()` is only a snapshot, so two
+        // concurrent calls would both see `true`, one would consume the handle and the other
+        // would join a non-joinable thread - which terminates. This flag is what makes the
+        // documented idempotence actually thread-safe.
+        if (m_impl->detaching) {
+            return;
+        }
+        m_impl->detaching = true;
+
         m_impl->stop = true;
         client = m_impl->client;
         m_impl->client = nullptr;
@@ -215,11 +240,12 @@ void BuiltInScheduler::Detach()
         self_detach = m_impl->thread.joinable() &&
                       m_impl->thread.get_id() == std::this_thread::get_id();
 
-        // **Read under the lock, so a second `Detach` cannot race the first.** The client's
-        // destructor detaches after the adopter already did, and both would otherwise read the
-        // same `std::thread` concurrently. The join itself happens outside the lock, because
-        // joining while holding the mutex the tick loop needs is a guaranteed deadlock.
-        joinable = m_impl->thread.joinable();
+        // **The handle is taken out under the lock, so this call owns it.** Joining outside the
+        // lock is required - the tick loop needs the mutex to notice the stop flag, so joining
+        // while holding it is a guaranteed deadlock - but acting on `m_impl->thread` outside
+        // the lock is what let two callers race. Moving it out gives this call sole ownership
+        // of the join, and leaves `m_impl->thread` empty for the next `Attach`.
+        owned = std::move(m_impl->thread);
     }
 
     // **The notify and the join happen outside the lock.** Joining while holding the mutex the
@@ -227,19 +253,22 @@ void BuiltInScheduler::Detach()
     // to re-acquire, and waits for a thread that is waiting for it.
     m_impl->wake.notify_all();
 
-    if (joinable) {
+    if (owned.joinable()) {
         if (self_detach) {
             // **`Detach` called from inside a callback**, so from the tick thread itself.
             // Joining would call `std::terminate`, so the thread is let go: the stop flag is
             // set, it re-reads it as soon as `Update()` returns, and it owns a reference to the
             // impl so it cannot outlive what it reads.
-            m_impl->thread.detach();
+            owned.detach();
         } else {
-            m_impl->thread.join();
+            owned.join();
         }
     }
 
     if (client == nullptr) {
+        // Nothing was attached, so there is no gate to release and no thread to wait for.
+        std::lock_guard<std::mutex> lock(m_impl->mutex);
+        m_impl->detaching = false;
         return;
     }
 
@@ -250,20 +279,26 @@ void BuiltInScheduler::Detach()
         // the single-threaded executor while this one is still unwinding it. The loop releases
         // it after `Update()` returns, which is the first moment it is safe.
         //
+        // **`detaching` stays set until then**, so a new scheduler cannot start a thread into
+        // this tick even though the scheduler object may already be gone.
+        //
         // **A `weak_ptr` to the client's state, not the client itself.** The client may be
         // destroyed from inside this very callback, so by the time the loop releases the gate
         // the `Client` object may be gone - and the state with it, which makes the release a
         // no-op rather than a use-after-free.
         std::lock_guard<std::mutex> lock(m_impl->mutex);
-        m_impl->detached_client        = Client::GetImpl(*client);
+        m_impl->detached_client        = Client::GetGate(*client);
         m_impl->release_client_on_exit = true;
         return;
     }
 
     // **Released here, because the join above has already proved the tick is finished.**
     // Leaving the client pointing at a scheduler that is being destroyed is a dangling pointer
-    // The client's destructor would follow.
-    client->ReleaseSchedulerGate();
+    // the client's destructor would follow.
+    client->ReleaseDriver();
+
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    m_impl->detaching = false;
 }
 
 bool BuiltInScheduler::IsRunning() const
