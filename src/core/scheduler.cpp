@@ -128,60 +128,71 @@ bool BuiltInScheduler::Attach(Client& client)
     // Started under the lock so `Detach` cannot observe a client with no thread; the new thread
     // only takes the mutex inside `wait_for`, which is after this scope releases it.
     std::shared_ptr<Impl> impl = m_impl;
-    m_impl->thread = std::thread([impl]() {
-        for (;;) {
-            Client* client = nullptr;
-            {
-                std::unique_lock<std::mutex> lock(impl->mutex);
-
-                // **A timed wait on the condition variable, not a sleep.** It is
-                // interruptible, so `Detach` does not have to wait out the interval, and it is
-                // the reason shutdown is immediate rather than "up to one interval".
-                impl->wake.wait_for(lock, impl->interval, [&impl]() { return impl->stop; });
-
-                if (impl->stop) {
-                    impl->thread_live = false;
-                    impl->wake.notify_all();
-                    return;
-                }
-                client = impl->client;
-            }
-
-            // Outside the lock: `Update()` runs callbacks and can re-enter the client, and
-            // holding a scheduler lock across arbitrary adopter code is how a lock order gets
-            // invented by accident.
-            if (client != nullptr) {
-                client->Update();
-            }
-
-            // **The deferred release, and it happens here because this is the only place that
-            // knows the tick has finished.** `Detach` called from inside a callback cannot
-            // join its own thread, so it sets the flag and lets the thread go - but the client
-            // is still inside `Update()` at that moment. Releasing the gate there would let
-            // another thread into the single-threaded executor while this one is unwinding it,
-            // and would let the client be destroyed, freeing the executor underneath this
-            // tick. So the release waits until `Update()` has returned.
-            //
-            // **By client identity, not by scheduler pointer.** The scheduler object may
-            // already be destroyed by now - `Detach` is called from its destructor in the
-            // common case - so naming it here would be a dangling pointer. The client outlives
-            // the scheduler in every ordering the contract allows.
-            Client* release = nullptr;
-            {
-                std::lock_guard<std::mutex> lock(impl->mutex);
-                if (impl->release_client_on_exit) {
-                    impl->release_client_on_exit = false;
-                    release                       = impl->detached_client;
-                    impl->detached_client         = nullptr;
-                }
-            }
-            if (release != nullptr) {
-                release->ReleaseSchedulerGate();
-            }
-        }
-    });
+    m_impl->thread = std::thread(&BuiltInScheduler::RunTickLoop, std::move(impl));
 
     return true;
+}
+
+// The tick loop, as a named function rather than a lambda.
+//
+// **A named function because it is the scheduler's whole behaviour**, not a callback passed to
+// `std::thread`. It is the thing a reader has to understand to know what the scheduler does, so
+// it belongs beside `Attach` and `Detach` rather than buried in a constructor argument.
+//
+// **`static`, because it must not touch `this`.** The thread outlives the scheduler object in
+// the self-detach case, so everything it needs comes from the `Impl` it holds a reference to.
+void BuiltInScheduler::RunTickLoop(std::shared_ptr<Impl> impl)
+{
+    for (;;) {
+        Client* client = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(impl->mutex);
+
+            // **A timed wait on the condition variable, not a sleep.** It is interruptible, so
+            // `Detach` does not have to wait out the interval, and it is the reason shutdown is
+            // immediate rather than "up to one interval".
+            impl->wake.wait_for(lock, impl->interval, [&impl]() { return impl->stop; });
+
+            if (impl->stop) {
+                impl->thread_live = false;
+                impl->wake.notify_all();
+                return;
+            }
+            client = impl->client;
+        }
+
+        // Outside the lock: `Update()` runs callbacks and can re-enter the client, and holding
+        // a scheduler lock across arbitrary adopter code is how a lock order gets invented by
+        // accident.
+        if (client != nullptr) {
+            client->Update();
+        }
+
+        // **The deferred release, and it happens here because this is the only place that
+        // knows the tick has finished.** `Detach` called from inside a callback cannot join its
+        // own thread, so it sets the flag and lets the thread go - but the client is still
+        // inside `Update()` at that moment. Releasing the gate there would let another thread
+        // into the single-threaded executor while this one is unwinding it, and would let the
+        // client be destroyed, freeing the executor underneath this tick. So the release waits
+        // until `Update()` has returned.
+        //
+        // **By client identity, not by scheduler pointer.** the scheduler object may already be
+        // destroyed by now - `Detach` is called from its destructor in the common case - so
+        // naming it here would be a dangling pointer. The client outlives the scheduler in
+        // every ordering the contract allows.
+        Client* release = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(impl->mutex);
+            if (impl->release_client_on_exit) {
+                impl->release_client_on_exit = false;
+                release                       = impl->detached_client;
+                impl->detached_client         = nullptr;
+            }
+        }
+        if (release != nullptr) {
+            release->ReleaseSchedulerGate();
+        }
+    }
 }
 
 void BuiltInScheduler::Detach()
@@ -236,8 +247,8 @@ void BuiltInScheduler::Detach()
 
     // **Released here, because the join above has already proved the tick is finished.**
     // Leaving the client pointing at a scheduler that is being destroyed is a dangling pointer
-    // the client's destructor would follow.
-    client->DetachScheduler(*this);
+    // The client's destructor would follow.
+    client->ReleaseSchedulerGate();
 }
 
 bool BuiltInScheduler::IsRunning() const

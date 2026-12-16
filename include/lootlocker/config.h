@@ -19,7 +19,7 @@ namespace lootlocker {
 
 class IStateWriter;
 class IHttpTransport;
-class Scheduler;
+class IScheduler;
 class TimezoneProvider;
 
 // The execution queue's policy (D25). Ported from the Unreal SDK's behaviour, not its
@@ -127,7 +127,7 @@ struct Config {
     // **One scheduler drives one client.** Two clients naming the same scheduler is refused
     // by the second one, which stays caller-pumped - the same two-loops-one-queue mistake as
     // two schedulers on one client (R15), seen from the other side.
-    std::weak_ptr<Scheduler> scheduler;
+    std::weak_ptr<IScheduler> scheduler;
 
     // The least-verbose level the SDK emits (D26).
     //

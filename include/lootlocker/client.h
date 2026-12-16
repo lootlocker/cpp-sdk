@@ -4,7 +4,7 @@
 //
 // It is not a singleton, it starts no thread, and it exposes no player-scoped feature
 // methods: those live on `Player` (D29). What stays here is what is game-scoped - the pump,
-// the seams, the event system, and the per-player state store. Constructing one starts
+// The seams, the event system, and the per-player state store. Constructing one starts
 // nothing; requests move only when someone calls `Update()`.
 
 #include <lootlocker/config.h>
@@ -23,7 +23,7 @@ namespace lootlocker {
 
 class Client;
 class IStateWriter;
-class Scheduler;
+class IScheduler;
 
 namespace core {
 class Executor;
@@ -213,10 +213,9 @@ public:
     //
     // **The identifier travels with the session, not through a shared slot** (T9h). A guest
     // start knows which identifier it sent, so it passes it here and the record is joined to
-    // the right account. An earlier version staged the identifier under one client-wide key
-    // and consumed whatever was there when a response arrived, so two overlapping guest
-    // starts could cross their identifiers - attaching the wrong one to a player, which is
-    // the exact failure D8 exists to prevent.
+    // the right account. A shared slot would let two overlapping guest starts cross their
+    // identifiers - attaching the wrong one to a player, which is the exact failure D8 exists
+    // to prevent.
     //
     // **An empty `guest_identifier` means "not a guest"**, which is what white label and
     // Steam pass. It does not clear an identifier the record already has.
@@ -387,21 +386,16 @@ private:
     // all. Attaching the same scheduler twice is a no-op that returns true.
     //
     // **Private, because the adopter names a scheduler in `Config`.** The handshake is between
-    // the client and the scheduler, and neither is the adopter's business - which is what
-    // moving the seam into `Config` bought.
-    bool AttachScheduler(Scheduler& scheduler);
+    // The client and the scheduler, and neither is the adopter's business.
+    bool AttachScheduler(IScheduler& scheduler);
 
-    // Releases a scheduler, if it is the one attached. Called by the scheduler's own
-    // `Detach`, and by the client's destructor.
-    void DetachScheduler(Scheduler& scheduler);
-
-    // Clears the driver gate without naming a scheduler.
+    // Clears the driver gate.
     //
-    // **For the one case where the scheduler object is already gone.** A scheduler that
-    // detaches itself from inside a callback cannot join its own thread, so it defers the
-    // release to the tick thread - and by the time that thread exits, the scheduler may have
-    // been destroyed. Naming it would be a dangling pointer, so the release is by identity
-    // alone: the gate is cleared, and the next `AttachScheduler` can take it.
+    // **Takes no scheduler, deliberately.** The only callers are the constructor's rollback
+    // (which just registered this scheduler) and the scheduler's own `Detach` (which only runs
+    // when it was the attached one), so neither needs to prove identity - and an API that
+    // required the original reference would be unusable for a caller that wanted to replace a
+    // driver, because it would not have one.
     void ReleaseSchedulerGate();
 
     // The correct form: the function is declared in `core` above, so the friend
@@ -416,9 +410,9 @@ private:
     // has to ask for it.
     //
     // **`BuiltInScheduler` is named separately because friendship is not inherited.** A
-    // `friend class Scheduler` would cover only the base's own members, and the built-in one
+    // `friend class IScheduler` would cover only the base's own members, and the built-in one
     // is where the handshake actually happens.
-    friend class Scheduler;
+    friend class scheduler;
     friend class BuiltInScheduler;
 
     // **The tests assert on the gate directly**, because a second scheduler's refusal is

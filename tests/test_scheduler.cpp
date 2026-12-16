@@ -22,7 +22,7 @@
 #include <lootlocker/session.h>
 #include <lootlocker/state_writer.h>
 
-// **The auth module is optional here.** The scheduler lives in `core`, so this suite has to
+// **The auth module is optional here.** the scheduler lives in `core`, so this suite has to
 // build and run in a core-only configuration - that is where a thread or teardown regression
 // would otherwise go unnoticed. The one test that drives the auth flow end to end is compiled
 // out when the module is absent.
@@ -56,7 +56,7 @@
 
 // **The gate, reached through the test-only friend.** The handshake is private now that the
 // scheduler is named in `Config`, but a second scheduler's refusal is only observable through
-// the gate - `IsRunning()` says whether a thread started, not whether the client accepted the
+// The gate - `IsRunning()` says whether a thread started, not whether the client accepted the
 // driver. This is the smallest surface that keeps the assertion possible.
 //
 // **In `lootlocker`, because that is where `client.h`'s friend declaration names it.** A type
@@ -64,13 +64,13 @@
 // linkage and not match either.
 namespace lootlocker {
 struct SchedulerTestAccess {
-    static bool Attach(Client& client, Scheduler& scheduler)
+    static bool Attach(Client& client, IScheduler& scheduler)
     {
         return client.AttachScheduler(scheduler);
     }
-    static void Detach(Client& client, Scheduler& scheduler)
+    static void Detach(Client& client, IScheduler&)
     {
-        client.DetachScheduler(scheduler);
+        client.ReleaseSchedulerGate();
     }
 };
 } // namespace lootlocker
@@ -81,9 +81,9 @@ using lootlocker::BuiltInScheduler;
 using lootlocker::Client;
 using lootlocker::Config;
 using lootlocker::IHttpTransport;
+using lootlocker::IScheduler;
 using lootlocker::NullStateWriter;
 using lootlocker::Result;
-using lootlocker::Scheduler;
 using lootlocker::Session;
 
 using namespace std::chrono_literals;
@@ -452,7 +452,7 @@ void TestClientWithoutSchedulerStartsNoThread()
 // The same measurement, with a scheduler: the count goes up by exactly one. This is what makes
 // the previous test's equality assertion mean something.
 //
-// **`baseline + 1`, not `> baseline`.** A scheduler that started two threads would satisfy
+// **`baseline + 1`, not `> baseline`.** a scheduler that started two threads would satisfy
 // "more than before" while breaking the one-thread contract the test exists to enforce.
 //
 // **The stopped count is polled to a bound, not read once.** `Detach()` joins the thread, so
@@ -502,7 +502,7 @@ void TestSchedulerStartsExactlyOneThread()
 
 // **A custom scheduler that never registers itself is still gated.**
 //
-// `Scheduler` is a public interface an engine wrapper implements, and nothing in the contract
+// `IScheduler` is a public interface an engine wrapper implements, and nothing in the contract
 // forces an implementation to call `Client::AttachScheduler` - so an implementation that just
 // starts its own ticker would leave the client believing it is caller-pumped. The client
 // therefore registers the scheduler in its own constructor, before `Attach` is called, which
@@ -512,14 +512,13 @@ void TestSchedulerStartsExactlyOneThread()
 // **The observable is that a second driver is refused.** A custom scheduler that started
 // ticking without registration would let `Update()` from this thread through, and the two
 // drivers would race over one queue.
-struct NaiveScheduler : Scheduler {
+struct NaiveScheduler : IScheduler {
     Client* client = nullptr;
     bool    attached = false;
 
     bool Attach(Client& c) override
     {
-        // Deliberately does not call `Client::AttachScheduler`. This is the implementation the
-        // finding describes: it starts ticking because it was told to, not because it asked.
+        // Deliberately does not call `Client::AttachScheduler`. This is the implementation the contract permits: it starts ticking because it was told to, not because it asked.
         client   = &c;
         attached = true;
         return true;
@@ -558,7 +557,7 @@ void TestCustomSchedulerIsRegisteredByTheClient()
 
 // **One scheduler cannot drive two clients, and the refused client is left caller-pumped.**
 //
-// This is the transactional half of attachment. A scheduler already driving client A must
+// This is the transactional half of attachment. a scheduler already driving client A must
 // refuse client B - one scheduler on two clients is the same two-loops-one-queue mistake as
 // two schedulers on one client, seen from the other side. But B has already registered the
 // scheduler by the time `Attach` is asked, so a refusal that is not rolled back leaves B
@@ -810,10 +809,10 @@ void TestDestroyingTheClientStopsTheScheduler()
 // finished.**
 //
 // This is the self-detach case: the completion callback runs on the tick thread, and destroying
-// the scheduler there means `Detach` cannot join its own thread. The naive fix - release the
-// client's gate immediately - opens a window in which another thread enters the
-// single-threaded executor while the tick thread is still unwinding it, and in which the client
-// can be destroyed, freeing the executor underneath that tick.
+// the scheduler there means `Detach` cannot join its own thread. Releasing the client's gate
+// immediately would open a window in which another thread enters the single-threaded executor
+// while the tick thread is still unwinding it, and in which the client can be destroyed,
+// freeing the executor underneath that tick.
 //
 // **The observable is that the client is caller-pumped again afterwards**, which only happens
 // if the deferred release ran. A release that never ran would leave the gate installed for
@@ -845,7 +844,7 @@ void TestSchedulerDestroyedFromCallbackReleasesGateAfterTheTick()
     // **The gate must still be installed while the callback runs.** That is the deferral: the
     // callback is inside `Update()`, so releasing the gate here would let another thread into
     // the single-threaded executor while this tick is still unwinding it. A release that
-    // happened immediately would make this `true`, which is the bug the finding describes.
+    // happened immediately would make this `true`, which is the failure this test exists to catch.
     bool gate_held_during_callback = false;
 
     // **The scheduler is destroyed from the callback**, which runs on the tick thread. This is

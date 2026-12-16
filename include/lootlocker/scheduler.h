@@ -14,7 +14,7 @@
 // platforms where thread creation is restricted, and makes shutdown ordering the SDK's
 // problem instead of the host's.
 //
-// **The seam is public and the mechanism is not** (D18). `Scheduler` is an interface an
+// **The seam is public and the mechanism is not** (D18). `IScheduler` is an interface an
 // engine wrapper can implement to drive the client from its own ticker; the tick loop lives
 // in a `.cpp`, so a game can drive the client however it likes and still cannot reach inside
 // it.
@@ -34,9 +34,9 @@ class Client;
 // **One scheduler per client** (R15). A client refuses a second one, because two loops
 // ticking one queue is a data race with a friendly name: the executor is single-threaded by
 // contract, and here the contract is enforced rather than documented.
-class Scheduler {
+class IScheduler {
 public:
-    virtual ~Scheduler() = default;
+    virtual ~IScheduler() = default;
 
     // Called by the client once, at construction, **after** the client has registered this
     // scheduler. The scheduler must call `client.Update()` from whatever thread it owns.
@@ -58,6 +58,19 @@ public:
     // scheduler. Returning `false` lets the client undo the registration it just made.
     //
     // An implementation that starts no thread and simply records the client returns `true`.
+    //
+    // **`Attach` must tick from one consistent thread.** This is a contract on the
+    // implementation, not a suggestion: the client's executor is single-threaded, and the
+    // client enforces it by naming the first thread that calls `Update()` and refusing any
+    // other. An engine wrapper that ticks from a job system, a thread pool, or any source that
+    // can hand the tick to a different thread each time will be refused - the client will
+    // appear to stall, and the log will say why.
+    //
+    // That is deliberate rather than an oversight. Unity's `MonoBehaviour.Update` and Unreal's
+    // `FTSTicker` both tick from one thread, so the contract costs an engine wrapper nothing;
+    // and the alternative - serialising ticks with a mutex so any thread may take a turn -
+    // would make an adopter's callbacks fire on whichever thread won, which is a worse thing
+    // to hand a game than a refusal it can see.
     virtual bool Attach(Client& client) = 0;
 
     // Called by the client once, at destruction, and by the scheduler's own destructor.
@@ -80,7 +93,7 @@ public:
 // there, and calling into the client from another thread is a data race - the same contract
 // as a host loop, just on a thread the adopter did not write. Stop the scheduler with
 // `Detach()` before touching the client from somewhere else.
-class BuiltInScheduler : public Scheduler {
+class BuiltInScheduler : public IScheduler {
 public:
     // 10 ms, which is the interval the README's hand-written loop uses. Fast enough that a
     // request submitted this frame is sent this frame, slow enough that an idle client is not
@@ -123,6 +136,12 @@ private:
     // condition variable it is about to wait on. A shared impl means the thread keeps its own
     // state alive until it exits, and the cost is one refcount.
     struct Impl;
+
+    // The tick loop. `static` because it must not touch `this`: the thread outlives the
+    // scheduler object in the self-detach case, so everything it needs comes from the `Impl` it
+    // holds a reference to.
+    static void RunTickLoop(std::shared_ptr<Impl> impl);
+
     std::shared_ptr<Impl> m_impl;
 };
 

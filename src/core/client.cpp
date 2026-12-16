@@ -25,7 +25,7 @@ struct Client::Impl {
     Error  config_error;
 
     // Sent as `LL-Instance-Identifier`. Generated once, at construction, so it is stable for
-    // the client's lifetime and two clients in one process differ (D20).
+    // The client's lifetime and two clients in one process differ (D20).
     std::string instance_identifier;
 
     // The default logger, owned here because `Config::logger` is a `weak_ptr` and the
@@ -124,7 +124,7 @@ struct Client::Impl {
     // stop and can tell a second one that the post is taken. Ownership the other way round
     // would make the client's constructor the thing that starts a thread, which is exactly
     // what D5 forbids.
-    Scheduler* scheduler = nullptr;
+    IScheduler* scheduler = nullptr;
 
     // The thread allowed to call `Update()` while a scheduler is attached.
     //
@@ -332,8 +332,8 @@ Client::Client(const Config& config) : m_impl(new Impl())
     // is therefore part of construction, where the client controls it, and `Attach` is only
     // told that it may start.
     //
-    // **Attachment is transactional.** A scheduler can refuse for a reason this client cannot
-    // see: one scheduler drives one client, so a scheduler already attached to client A must
+    // **Attachment is transactional.** a scheduler can refuse for a reason this client cannot
+    // see: One scheduler drives one client, so a scheduler already attached to client A must
     // refuse client B. If B kept the registration it just made, B would reject its own
     // caller-pumped `Update()` calls - believing it is driven when it is not - and destroying
     // B would call `Detach()` and stop A's scheduler. So a refusal is rolled back, and B stays
@@ -342,16 +342,16 @@ Client::Client(const Config& config) : m_impl(new Impl())
     // **A `weak_ptr`, so a scheduler the adopter has already destroyed is simply absent.** The
     // client falls back to caller-pumped rather than dereferencing freed memory - the same
     // treatment the transport and state writer get.
-    if (std::shared_ptr<Scheduler> scheduler = config.scheduler.lock()) {
+    if (std::shared_ptr<IScheduler> scheduler = config.scheduler.lock()) {
         if (AttachScheduler(*scheduler) && !scheduler->Attach(*this)) {
-            DetachScheduler(*scheduler);
+            ReleaseSchedulerGate();
         }
     }
 }
 
 Client::~Client()
 {
-    // **The scheduler is stopped before anything a tick touches is destroyed.**
+    // **the scheduler is stopped before anything a tick touches is destroyed.**
     //
     // `Detach` joins the thread, so this is a wait rather than a race: an adopter who destroys
     // the client while a tick is in progress gets a client that is not destroyed until that
@@ -361,9 +361,9 @@ Client::~Client()
     // **The pointer stays installed until `Detach` has joined.** Clearing it first would open a
     // window in which another thread calls `Update()`, skips the affinity gate because
     // `m_impl->scheduler` is null, and enters the single-threaded executor while the tick
-    // thread is still in flight. `Detach` releases it through `DetachScheduler`, which is the
+    // thread is still in flight. `Detach` releases it through `ReleaseSchedulerGate`, which is the
     // one place that clears it.
-    Scheduler* scheduler = nullptr;
+    IScheduler* scheduler = nullptr;
     {
         std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
         scheduler = m_impl->scheduler;
@@ -382,6 +382,14 @@ bool Client::Update()
     // loop after handing the client to a scheduler. Two loops over one queue is a data race
     // with a friendly name, so here the contract is enforced: the first tick after an attach
     // names the thread, and any other thread is refused.
+    //
+    // **This is what makes a multi-threaded scheduler safe to refuse rather than to support.**
+    // An engine wrapper that ticks from a job system or a thread pool would hand the tick to a
+    // different thread each time, and every one after the first is refused. That is the
+    // intended outcome: the alternative is serialising ticks so any thread may take a turn,
+    // which would fire the adopter's callbacks on whichever thread won the lock. A refusal the
+    // adopter can see and log is a better thing to hand a game than a callback on an arbitrary
+    // worker thread. `IScheduler::Attach` states the same contract from the scheduler's side.
     //
     // Refused means "does no work and returns false", not "blocks". Returning false is what
     // stops a `while (Update())` loop at its first iteration instead of letting it spin
@@ -454,12 +462,12 @@ EventSystem& Client::Events()
     return m_impl->events;
 }
 
-bool Client::AttachScheduler(Scheduler& scheduler)
+bool Client::AttachScheduler(IScheduler& scheduler)
 {
     std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
 
     if (m_impl->scheduler == &scheduler) {
-        // Attaching the same scheduler twice is a no-op, not a failure. A scheduler that
+        // Attaching the same scheduler twice is a no-op, not a failure. a scheduler that
         // re-attaches after a `Detach` is doing something reasonable, and refusing it would
         // make "attach" mean something different the second time.
         return true;
@@ -474,21 +482,6 @@ bool Client::AttachScheduler(Scheduler& scheduler)
     m_impl->driver_thread_known  = false;
     m_impl->refusal_logged       = false;
     return true;
-}
-
-void Client::DetachScheduler(Scheduler& scheduler)
-{
-    std::lock_guard<std::mutex> lock(m_impl->driver_mutex);
-
-    // Only the attached one is released. A stale scheduler that was refused must not detach
-    // the one that was actually accepted.
-    if (m_impl->scheduler != &scheduler) {
-        return;
-    }
-
-    m_impl->scheduler            = nullptr;
-    m_impl->driver_thread_known  = false;
-    m_impl->refusal_logged       = false;
 }
 
 void Client::ReleaseSchedulerGate()
@@ -597,9 +590,8 @@ void Client::SetSession(const Session& session, const std::string& guest_identif
     // **The identifier comes from the caller, not from a shared slot** (T9h).
     //
     // The caller is the auth path that sent the request, so it knows which identifier that
-    // request carried. An earlier version staged it under one client-wide key and consumed
-    // whatever was there when a response arrived - so two overlapping guest starts could
-    // cross their identifiers, and the wrong one would be attached to a player.
+    // request carried. A shared slot would let two overlapping guest starts cross their
+    // identifiers, and the wrong one would be attached to a player.
     //
     // **The record's own value still wins when it already has one.** A restored player's
     // identifier is the one its account was created with, and a later session for the same
